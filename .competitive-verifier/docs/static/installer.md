@@ -19,4 +19,9 @@ redirect_from:
 1.  (Additional) Add <input type="text" readonly id="badge-pages-raw"> to `README.md` (The badge <a id="badge-pages-link" target="_blank"><img id="badge-pages-img"></a> will be added)
 
 ## GitHub Actions template
-{%- include installer.template.html -%}
+
+{% include installer.template.html %}
+
+When you run the workflow, GitHub Actions installs this fork of `competitive-verifier`.
+
+See each action's `action.yml` in [competitive-verifier/actions](https://github.com/competitive-verifier/actions/tree/v2) for its inputs.

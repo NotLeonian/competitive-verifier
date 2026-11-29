@@ -18,4 +18,9 @@ lang: ja
 1.  `README.md` に <input type="text" readonly id="badge-pages-raw"> と書き足す (バッジ <a id="badge-pages-link" target="_blank"><img id="badge-pages-img"></a> が貼られる)
 
 ## GitHub Actions テンプレート
-{%- include installer.template.html -%}
+
+{% include installer.template.html %}
+
+ワークフローを実行すると、GitHub Actions がこのフォークをインストールします。
+
+各アクションに指定できる引数は、[competitive-verifier/actions](https://github.com/competitive-verifier/actions/tree/v2) の各ディレクトリにある `action.yml` で確認できます。

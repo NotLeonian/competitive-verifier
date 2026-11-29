@@ -18,7 +18,7 @@ This is [Not_Leonian](https://github.com/NotLeonian)'s fork of [competitive-veri
 See [GitHub Pages](https://notleonian.github.io/competitive-verifier/installer.html).
 [日本語](https://notleonian.github.io/competitive-verifier/installer.ja.html)
 
-To use this fork with the generated workflow, specify the fork's package in every `competitive-verifier/actions/setup@v2` step:
+The generated workflow installs this fork. For an existing workflow, set `package` in every `competitive-verifier/actions/setup@v2` step:
 
 ```yaml
 - name: Set up competitive-verifier
