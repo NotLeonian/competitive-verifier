@@ -59,6 +59,28 @@ def test_list_dependencies_reuses_worker(testtemp: pathlib.Path, mocker: MockerF
 
 
 @pytest.mark.allow_mkdir
+def test_worker_outlives_project_directory(
+    testtemp: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    python_dependency_worker: PythonDependencyWorker,
+):
+    project = testtemp / "project"
+    project.mkdir()
+    source = pathlib.Path("main.py")
+    (project / source).write_text("pass\n", encoding="utf-8")
+    with monkeypatch.context() as context:
+        context.chdir(project)
+        assert python_dependency_worker.list_dependencies(
+            source, pathlib.Path(), timeout=5
+        ) == [project / source]
+
+    moved = project.rename(testtemp / "moved")
+    assert python_dependency_worker.list_dependencies(
+        pathlib.Path("moved") / source, pathlib.Path("moved"), timeout=5
+    ) == [moved / source]
+
+
+@pytest.mark.allow_mkdir
 def test_list_dependencies_isolates_worker_requests(
     testtemp: pathlib.Path, mocker: MockerFixture
 ):
@@ -376,7 +398,9 @@ def test_list_dependencies_timeout(
 
 
 def test_list_dependencies_recovers_from_worker_error(
-    testtemp: pathlib.Path, mocker: MockerFixture
+    testtemp: pathlib.Path,
+    mocker: MockerFixture,
+    python_dependency_worker: PythonDependencyWorker,
 ):
     source = testtemp / "main.py"
     source.write_text("value = 42\n", encoding="utf-8")
@@ -392,3 +416,5 @@ def test_list_dependencies_recovers_from_worker_error(
     mocker.stop(malformed_request)
     assert PythonLanguage().list_dependencies(source, basedir=testtemp) == [source]
     assert processes.call_count == 2
+    python_dependency_worker.close()
+    assert processes.spy_return.returncode == 0
