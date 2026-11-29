@@ -123,7 +123,7 @@
 
         const includeParam = include ? `    ${yamlTextProperty('include', include)}` : '    # include: your-own-include/'
         const excludeParam = exclude ? `    ${yamlTextProperty('exclude', exclude)}` : '    # exclude: your-own-exclude/'
-        const configParam = configToml ? `    config: ${configToml}` : '    # config: .verify-helper/config.toml'
+        const configParam = configToml ? `    config: ${configToml}` : '    # config: .competitive-verifier/config.toml'
 
         let ojResolve = false
 
@@ -262,6 +262,12 @@
       const initializeForVerification = []
       initLanguages(initializeForResolving, initializeForVerification)
 
+      const setupVerifier = `      - name: Set up competitive-verifier
+        uses: competitive-verifier/actions/setup@v2
+        with:
+          cache-pip: true
+          package: git+https://github.com/NotLeonian/competitive-verifier.git@main`
+
       let actionYaml = `name: verify
 on:
   push:
@@ -296,10 +302,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up competitive-verifier
-        uses: competitive-verifier/actions/setup@v2
-        with:
-          cache-pip: true
+${setupVerifier}
 
 `
 
@@ -358,10 +361,7 @@ jobs:
       - name: Download verify_files.json
         uses: competitive-verifier/actions/download-verify-artifact@v2
 
-      - name: Set up competitive-verifier
-        uses: competitive-verifier/actions/setup@v2
-        with:
-          cache-pip: true
+${setupVerifier}
 `
       if (initializeForVerification.length > 0) {
         actionYaml += `${stepDefinition(["      # Initialize your own environment for verification.", ...initializeForVerification])}\n`
@@ -377,7 +377,7 @@ jobs:
           timeout: 1800
 `
       if (inputPrevResult.checked) {
-        actionYaml += `          prev-result: \${{ steps.restore-cached-results.outputs.cache-hit && 'merged-result.json' || ''}}
+        actionYaml += `          prev-result: \${{ steps.restore-cached-results.outputs.cache-matched-key && 'merged-result.json' || '' }}
 `
       }
       if (inputHasYukicoder.checked) {
@@ -425,10 +425,7 @@ jobs:
         env:
           SRCDIR: .artifacts/Bundled-\${{ runner.os }}
 
-      - name: Set up competitive-verifier
-        uses: competitive-verifier/actions/setup@v2
-        with:
-          cache-pip: true
+${setupVerifier}
 `
 
       if (inputPrevResult.checked) {
@@ -516,7 +513,11 @@ jobs:
     else
       inputHasYukicoder.checked = false
 
-    inputPrevResult.checked = urlParams.get("prev-result") != null
+    const usePrevResult = urlParams.get("prev-result")
+    if (usePrevResult != null) {
+      // Older links used an empty value to enable the cache.
+      inputPrevResult.checked = usePrevResult !== "0"
+    }
 
     const loadLanguages = () => {
       const input = urlParams.get("langs")
@@ -556,11 +557,7 @@ jobs:
       urlParams.set("tokens", "")
     }
 
-    if (inputPrevResult.checked) {
-      urlParams.set("prev-result", "")
-    } else {
-      urlParams.delete("prev-result")
-    }
+    urlParams.set("prev-result", Number(inputPrevResult.checked))
 
     const langs = []
     if (inputLangCpp.checked) langs.push("cpp")
@@ -632,8 +629,9 @@ jobs:
   }
 
   async function retrieveDefaultBranch() {
-    const [_, repoUser, repoName] = parseRepository()
-    if (!repoName) return
+    const repo = parseRepository()
+    if (!repo) return
+    const [_, repoUser, repoName] = repo
     const url = `https://api.github.com/repos/${repoUser}/${repoName}`
     const response = await fetch(url).then(r => r.json())
     if (response.default_branch) {
@@ -642,15 +640,9 @@ jobs:
   }
 
   function parseRepository() {
-    let repsitory = inputRepo.value.trim()
-    if (repsitory.endsWith('.git')) {
-      repsitory = repsitory.substring(0, repsitory.length - 4)
-    }
-    let found = repsitory.match(/github.com\/([^/]+)\/([^/]+)$/)
-    if (!found) {
-      found = repsitory.match(/^([^/]+)\/([^/]+)$/)
-    }
-    return found
+    const repository = inputRepo.value.trim().replace(/\.git$/, '')
+    return repository.match(/github\.com[/:]([^/]+)\/([^/]+)$/)
+      || repository.match(/^([^/]+)\/([^/]+)$/)
   }
 
   inputRepo.addEventListener('change', retrieveDefaultBranch)

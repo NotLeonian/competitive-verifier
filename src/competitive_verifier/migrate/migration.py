@@ -222,7 +222,7 @@ def main(*, dry_run: bool) -> bool:
 
     logger.info("Complete migrations")
     print("Next steps")
-    page = "https://competitive-verifier.github.io/competitive-verifier"
+    page = "https://notleonian.github.io/competitive-verifier"
     print(f"  1. Open {page}/installer.html?{urllib.parse.urlencode(d)}")
     print("  2. Update your GitHub Actions.")
     return True

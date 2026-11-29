@@ -53,6 +53,8 @@ class PythonDependencyWorker:
                 text=True,
                 encoding="utf-8",
                 env=environment,
+                # A long-lived worker must not lock the caller's directory on Windows.
+                cwd=sys.base_prefix,
             )
             self._process = process
             self._stderr = stderr
@@ -61,8 +63,13 @@ class PythonDependencyWorker:
         self._executable = executable
         self._environment = environment
 
-    def _stop(self) -> str:
+    def _stop(self, *, force: bool = False) -> str:
         if self._process is not None:
+            if not force and self._process.stdin is not None:
+                # EOF lets the interpreter exit before its Windows venv launcher.
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    self._process.stdin.close()
+                    self._process.wait(timeout=5)
             if self._process.poll() is None:
                 self._process.kill()
             self._process.wait()
@@ -118,16 +125,18 @@ class PythonDependencyWorker:
                 self._start(sys.executable, environment)
             assert self._process is not None
             assert self._executor is not None
-            future = self._executor.submit(self._exchange, self._process, path, basedir)
+            future = self._executor.submit(
+                self._exchange, self._process, path.absolute(), basedir.absolute()
+            )
             try:
                 response = future.result(timeout=timeout)
             except concurrent.futures.TimeoutError as e:
-                self._stop()
+                self._stop(force=True)
                 raise RuntimeError(
                     f"Failed to analyze the dependency graph (timeout): {path}"
                 ) from e
             except (OSError, EOFError) as e:
-                detail = self._stop()
+                detail = self._stop(force=True)
                 raise RuntimeError(
                     f"Failed to analyze the dependency graph: {path}\n{detail}"
                 ) from e

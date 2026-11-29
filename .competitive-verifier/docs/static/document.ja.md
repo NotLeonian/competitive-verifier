@@ -11,7 +11,34 @@ lang: ja
 - [English Version](document.html)
 - [日本語バージョン](document.ja.html)
 
-## 各サービスでの自動検証
+## テストの実行（`verify`）
+
+以下の例では、[ワークフローのテンプレート](installer.ja.html) と同じように、`setup` ステップでこのフォークをインストールしてから各アクションを実行します。
+
+{% raw %}
+```yml
+      - uses: competitive-verifier/actions/verify@v2
+        with:
+          # verify-files: verify_files.json
+          destination: ${{ runner.temp }}/result.json
+          prev-result: ${{ steps.restore-cached-results.outputs.cache-matched-key && 'merged-result.json' || '' }}
+          split-size: ${{ env.SPLIT_SIZE }}
+          split-index: ${{ matrix.index }}
+          timeout: 1800
+        env:
+          YUKICODER_TOKEN: ${{ secrets.YUKICODER_TOKEN }}
+```
+{% endraw %}
+
+- `verify-files` には、`oj-resolve` などが出力した JSON ファイルのパスを指定します。`competitive-verifier/actions/download-verify-artifact` を既定の設定で使う場合は省略できます。
+- `destination` には、検証結果を JSON 形式で書き込むファイルのパスを指定します。
+- `prev-result` に前回の検証結果を渡すと、成功したテストの結果を再利用できます。前回の結果がないテストや成功しなかったテストは実行します。前回の結果はリポジトリにコミットするか、テンプレートのように `actions/cache` で保存して復元します。
+- 既定では、検証するファイルとその依存先の更新日時を使って、テストを再実行するかを決めます。`hash` を `true` にすると、それらのファイルの内容と検証の設定から計算したハッシュを比較します。どちらの場合も、テストデータをハッシュで識別できるときは、現在のデータとキャッシュにあるデータが前回検証したデータと一致するかを確認します。
+- `split-size` には、検証を分担するジョブの個数を指定します。各ジョブが担当するファイルの個数がなるべく等しくなるように分割します。
+- `split-index` には、各ジョブに割り当てた `0` から `split-size - 1` までの番号を指定します。例では `matrix.index` からその番号を取得します。
+- `timeout` には、`verify` の制限時間を秒単位で指定します。
+
+yukicoder からテストケースをダウンロードする場合は、シークレット `YUKICODER_TOKEN` にトークンの値だけを保存し、例のように環境変数として渡します。
 
 ### 対応サービス一覧
 {:#supported-platforms}
@@ -109,8 +136,23 @@ int main()
 ## 依存関係の解決
 ### oj-resolve
 
-Online Judge Verification Helper の機能を使って、ソースコードを解析します。
+`oj-resolve` はソースコードを解析し、ファイル間の依存関係と各ファイルを検証する方法を調べます。Online Judge Verification Helper 形式のコメントも読み取ります。Python のファイルがインポートするモジュールを調べる際には、upstream の `competitive-verifier` では `importlab` を、このフォークでは `modulegraph2` を使います。
 
+```yml
+      - uses: competitive-verifier/actions/oj-resolve@v2
+        with:
+          output-path: verify_files.json
+          # Specify patterns
+          include: your-own-include/
+          exclude: your-own-exclude/
+          # If you have config.toml
+          config: .competitive-verifier/config.toml
+```
+
+- `output-path` には、ファイル間の依存関係や各ファイルを検証する方法を JSON 形式で書き込むパスを指定します。`verify` と `docs` はこのファイルを読み込みます。
+- `include` には、解析するディレクトリやファイルを指定します。ワイルドカードも使えます。
+- `exclude` には、解析から除くディレクトリやファイルを指定します。ワイルドカードも使えます。
+- `config` には、言語ごとの設定を書いた `config.toml` のパスを指定します。既定の設定を使う場合は省略できます。
 
 #### 対応している言語
 {:.no_toc}
@@ -305,7 +347,22 @@ int main()
 
 [https://github.com/competitive-verifier/csharp-resolver](competitive-verifier/csharp-resolver) を使います。
 
-## ドキュメント生成
+## ドキュメントの生成（`docs`）
+
+{% raw %}
+```yml
+      - uses: competitive-verifier/actions/docs@v2
+        with:
+          # verify-files: verify_files.json
+          verify-result: ${{ github.workspace }}/merged-result.json
+          destination: _jekyll
+          write-summary: true
+```
+{% endraw %}
+
+- `verify-result` には、`verify` が出力した JSON ファイルのパスを指定します。複数のジョブで検証した場合は、ダウンロードした各ジョブの結果をワイルドカードで指定するか、`competitive-verifier/actions/merge-result` で結果をまとめたファイルを渡します。
+- `destination` には、ドキュメントを書き出すディレクトリを指定します。例では `_jekyll` に書き出します。`actions/jekyll-build-pages` の `source` にも同じディレクトリを指定してください。
+- `write-summary` を `true` にすると、GitHub Actions のジョブのサマリーに検証結果が表示されます。
 
 ### ソースコードのページへの Markdown の埋め込み
 

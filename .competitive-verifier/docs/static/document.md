@@ -8,7 +8,34 @@
 - [English Version](document.html)
 - [日本語バージョン](document.ja.html)
 
-## Automating the verification
+## Automating the verification: verify
+
+The examples below assume that the `setup` step has installed this fork, as in the [workflow template](installer.html).
+
+{% raw %}
+```yml
+      - uses: competitive-verifier/actions/verify@v2
+        with:
+          # verify-files: verify_files.json
+          destination: ${{ runner.temp }}/result.json
+          prev-result: ${{ steps.restore-cached-results.outputs.cache-matched-key && 'merged-result.json' || '' }}
+          split-size: ${{ env.SPLIT_SIZE }}
+          split-index: ${{ matrix.index }}
+          timeout: 1800
+        env:
+          YUKICODER_TOKEN: ${{ secrets.YUKICODER_TOKEN }}
+```
+{% endraw %}
+
+- Set `verify-files` to the path of the JSON file produced by a command such as `oj-resolve`. You can omit it when using `competitive-verifier/actions/download-verify-artifact` with its default settings.
+- Set `destination` to the path where `verify` should write the results in JSON format.
+- Pass the previous results to `prev-result` to reuse successful checks. The verifier runs tests that have no recorded result or did not succeed. You can commit the results to your repository or save and restore them with `actions/cache`, as the template does.
+- By default, `verify` checks the timestamps of the file and its dependencies to decide whether to rerun tests. Set `hash` to `true` to compare a hash of their contents and the verification settings. Both modes also compare test data hashes against the previous result and cached test data when those hashes are available.
+- Set `split-size` to the number of jobs sharing the work. Each job gets roughly the same number of files.
+- Give each job a `split-index` from `0` to `split-size - 1`. The example uses `matrix.index` for this.
+- Set `timeout` to the time limit for `verify` in seconds.
+
+To download test cases from yukicoder, store the token value alone in the `YUKICODER_TOKEN` secret and pass it as an environment variable as shown above.
 
 ### Supported judging platforms
 {:#supported-platforms}
@@ -106,7 +133,23 @@ Specify the document output mode.
 ## Resolving dependencies
 ### oj-resolve
 
-`oj-resolve` subcommand reslove source code status by Online Judge Verification Helper.
+`oj-resolve` analyzes source files to determine their dependencies and how to verify them. It also reads comments written for Online Judge Verification Helper. To trace imports in Python files, upstream `competitive-verifier` uses `importlab` and this fork uses `modulegraph2`.
+
+```yml
+      - uses: competitive-verifier/actions/oj-resolve@v2
+        with:
+          output-path: verify_files.json
+          # Specify patterns
+          include: your-own-include/
+          exclude: your-own-exclude/
+          # If you have config.toml
+          config: .competitive-verifier/config.toml
+```
+
+- `output-path`: The output path for `verify_files.json`. This file contains all information about file dependencies, test information, and more. Used by both `verify` and `docs`.
+- `include`: Specify directories or files if you want to target only specific files. Wildcards are also supported.
+- `exclude`: Specify directories or files if you want to exclude specific files. Wildcards are also supported.
+- `config`: The path to `config.toml`, described below. Required when configuring language-specific settings.
 
 #### Supported languages
 {:.no_toc}
@@ -303,7 +346,22 @@ int main()
 Use [https://github.com/competitive-verifier/csharp-resolver](competitive-verifier/csharp-resolver).
 
 
-## Generating Documentation
+## Generating Documentation: docs
+
+{% raw %}
+```yml
+      - uses: competitive-verifier/actions/docs@v2
+        with:
+          # verify-files: verify_files.json
+          verify-result: ${{ github.workspace }}/merged-result.json
+          destination: _jekyll
+          write-summary: true
+```
+{% endraw %}
+
+- Set `verify-result` to the path of the JSON file produced by `verify`. After a parallel run, download the results from each job and pass a wildcard matching them, or pass a single file produced by `competitive-verifier/actions/merge-result`.
+- Set `destination` to the directory where `docs` should write the documentation. Use the same directory as the `source` for `actions/jekyll-build-pages`. The example uses `_jekyll`.
+- Set `write-summary` to `true` to display verification results in the GitHub Actions job summary.
 
 ### Embedding Markdown to pages for source codes
 
