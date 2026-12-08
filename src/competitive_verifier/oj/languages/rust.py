@@ -248,7 +248,7 @@ def _related_source_files(
             pathlib.Path(metadata["workspace_root"])
         ]
 
-    # Runs `cargo check` to generate `$target_directory/debug/deps/*.d`.
+    # Runs `cargo check` to generate dep-info for every target.
     if pathlib.Path(metadata["workspace_root"]) not in _cargo_checked_workspaces:
         command_stdout(
             [
@@ -270,6 +270,9 @@ def _related_source_files(
         for p in metadata["packages"]
         if p["id"] in metadata["workspace_members"]
     )
+    debug_dir = pathlib.Path(
+        metadata.get("build_directory", metadata["target_directory"]), "debug"
+    )
     for target in targets_in_workspace:
         # Finds the **latest** "dep-info" file that contains a line in the following format, and parses the line.
         #
@@ -279,18 +282,20 @@ def _related_source_files(
         #
         # - https://github.com/rust-lang/cargo/blob/rust-1.49.0/src/cargo/core/compiler/fingerprint.rs#L1979-L1997
         # - https://github.com/rust-lang/cargo/blob/rust-1.49.0/src/cargo/core/compiler/fingerprint.rs#L1824-L1830
+        crate_name = _crate_name(target)
+        hashed_name = f"{crate_name}-*.d"
         if _is_build(target):
-            dep_info_paths = pathlib.Path(
-                metadata["target_directory"], "debug", "build"
-            ).rglob(f"{_crate_name(target)}-*.d")
-        elif _is_example(target):
-            dep_info_paths = pathlib.Path(
-                metadata["target_directory"], "debug", "examples"
-            ).glob(f"{_crate_name(target)}-*.d")
+            legacy_paths = (debug_dir / "build").rglob(hashed_name)
+            out_name = f"{crate_name}.d"
         else:
-            dep_info_paths = pathlib.Path(
-                metadata["target_directory"], "debug", "deps"
-            ).glob(f"{_crate_name(target)}-*.d")
+            subdir = "examples" if _is_example(target) else "deps"
+            legacy_paths = (debug_dir / subdir).glob(hashed_name)
+            out_name = hashed_name
+        # Cargo 1.100 puts dep-info in each compilation unit's output directory.
+        dep_info_paths = itertools.chain(
+            legacy_paths, debug_dir.glob(f"build/*/*/out/{out_name}")
+        )
+
         for dep_info_path in sorted(
             dep_info_paths, key=lambda p: p.stat().st_mtime_ns, reverse=True
         ):
@@ -531,7 +536,7 @@ def _ensure_target(metadata: dict[str, Any], src_path: pathlib.Path) -> dict[str
     return target
 
 
-def _crate_name(target: dict[str, Any]) -> bool:
+def _crate_name(target: dict[str, Any]) -> str:
     return target["name"].replace("-", "_")
 
 

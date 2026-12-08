@@ -5,9 +5,11 @@ import pytest
 from pytest_mock import MockerFixture
 
 from competitive_verifier import app
+from competitive_verifier.exec import command_stdout
 from competitive_verifier.oj.languages import special_comments
 
 from .data.integration_data import IntegrationData
+from .data.rust import RustWithoutConfigData
 from .types import FilePaths
 
 
@@ -54,6 +56,12 @@ def make_args() -> _ArgsFunc:
     return _make_args
 
 
+class Rust199Data(RustWithoutConfigData):
+    @classmethod
+    def input_name(cls) -> str:
+        return "RustData1.99"
+
+
 @pytest.mark.integration
 @pytest.mark.usefixtures("additional_path")
 @pytest.mark.order(-1000)
@@ -85,6 +93,19 @@ class TestCommandOjResolve:
         verify.write_text(stdout, encoding="utf-8")
 
         integration_data.assert_oj_resolve()
+
+    @pytest.mark.usefixtures("setenv_resolve")
+    @pytest.mark.parametrize("integration_data", [Rust199Data], indirect=True)
+    def test_oj_resolve_rust_1_99(
+        self,
+        make_args: _ArgsFunc,
+        capfd: pytest.CaptureFixture[str],
+        integration_data: IntegrationData,
+    ):
+        version = command_stdout(["rustc", "--version"]).split()[1]
+        if version != "1.99.0":
+            pytest.skip(f"RustData1.99 requires rustc 1.99.0, found {version}")
+        self.test_oj_resolve_by_lang_data(make_args, integration_data, capfd)
 
     @pytest.mark.usefixtures("setenv_resolve")
     def test_without_include_exclude(

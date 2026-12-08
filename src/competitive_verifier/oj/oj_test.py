@@ -1,17 +1,20 @@
+import contextlib
 import math
 import os
 import pathlib
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import dataclass
 from logging import getLogger
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
@@ -25,6 +28,9 @@ from competitive_verifier.models import (
 
 from . import gnu
 from .format import Printer, green, red
+
+if sys.platform == "linux":
+    from . import _linux_run
 
 logger = getLogger(__name__)
 
@@ -45,6 +51,72 @@ class OjExecInfo:
     """The returncode of the executed command"""
 
 
+if sys.platform == "win32":
+    from ._windows_job import popen as _popen_command
+else:
+
+    @contextlib.contextmanager
+    def _popen_command(
+        command: list[str],
+        *,
+        env: dict[str, str] | None,
+        stdin: BinaryIO | int | None,
+        stderr: TextIO,
+    ) -> Generator[subprocess.Popen[str], None, None]:
+        with subprocess.Popen(
+            command,
+            env=env,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            encoding="utf-8",
+            start_new_session=True,
+        ) as proc:
+            try:
+                yield proc
+            finally:
+                # The group can outlive its leader. Descendants that changed
+                # sessions are outside the reach of this fallback.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _run_timed_command(
+    command: list[str],
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    timeout: float | None,
+) -> tuple[str, int, float] | tuple[None, None, float]:
+    if sys.platform == "linux":
+        try:
+            return _linux_run.run(command, env=env, stdin=stdin, timeout=timeout)
+        except _linux_run.SubreaperUnavailableError as error:
+            logger.warning(
+                "Only the original process group can be cleaned up because Linux "
+                "descendant tracking is unavailable: %s",
+                error,
+            )
+    begin = time.perf_counter()
+    try:
+        with _popen_command(command, env=env, stdin=stdin, stderr=sys.stderr) as proc:
+            stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, None, time.perf_counter() - begin
+    return stdout, proc.returncode, time.perf_counter() - begin
+
+
+def run_command(
+    command: list[str],
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    timeout: float | None,
+) -> tuple[str, int] | tuple[None, None]:
+    """Run `command` and return (stdout, returncode)."""
+    return _run_timed_command(command, env=env, stdin=stdin, timeout=timeout)[:2]
+
+
 def measure_command(
     command: list[str] | str,
     *,
@@ -53,53 +125,37 @@ def measure_command(
     timeout: float | None = None,
     gnu_time: bool = False,
 ) -> OjExecInfo:
-    if isinstance(command, str):
-        command = shlex.split(command)
+    argv = shlex.split(command) if isinstance(command, str) else command
 
-    if len(command) == 0:
+    if not argv:
         raise CaseExecutionError
 
     with gnu.GnuTimeWrapper(enabled=gnu_time) as gw:
-        if shutil.which(command[0]) is None:
+        if shutil.which(argv[0]) is None:
             raise CaseExecutionError
 
-        command = gw.get_command(command)
-        begin = time.perf_counter()
-
-        # We need kill processes called from the "time" command using process groups. Without this, orphans spawn. see https://github.com/kmyk/online-judge-tools/issues/640
-        start_new_session = gw.gnu_time is not None
+        argv = gw.get_command(argv)
+        if env is not None:
+            env = os.environ | env
 
         try:
-            if env is not None:
-                env = os.environ | env
-            proc = subprocess.run(
-                command,
+            answer, returncode, elapsed = _run_timed_command(
+                argv,
                 env=env,
-                timeout=timeout,
                 stdin=stdin,
-                stdout=subprocess.PIPE,
-                stderr=sys.stderr,
-                encoding="utf-8",
-                start_new_session=start_new_session,
-                check=False,
+                timeout=timeout,
             )
-            answer = proc.stdout
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            answer = None
-            returncode = None
         except Exception as e:
             logger.exception(
                 "'%s' is not executable.",
-                command,
+                argv,
                 extra={"github": GitHubMessageParams()},
             )
             raise CaseExecutionError from e
 
-        end = time.perf_counter()
         return OjExecInfo(
             answer=answer,
-            elapsed=end - begin,
+            elapsed=elapsed,
             memory=gw.get_memory(),
             returncode=returncode,
         )
