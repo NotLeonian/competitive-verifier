@@ -1,5 +1,6 @@
 import os
 import pathlib
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -23,6 +24,19 @@ from competitive_verifier.models import (
 from competitive_verifier.models.verification import BaseProblemVerification
 from competitive_verifier.oj import LocalProblem, problem_from_url
 from competitive_verifier.oj.oj_test import OjTestArguments
+
+
+def test_local_verification_before_oj_import():
+    program = """\
+import sys
+from competitive_verifier.models import LocalProblemVerification
+
+assert "competitive_verifier.oj" not in sys.modules
+verification = LocalProblemVerification(input="cases", command="unused")
+verification.is_testdata_cached()
+assert "competitive_verifier.oj" in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", program], check=True)
 
 
 def from_url_force(url: str):

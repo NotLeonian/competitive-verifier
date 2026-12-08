@@ -3,6 +3,8 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+import competitive_verifier
+
 from .path import ForcePosixPath
 from .problem import TestCaseProvider
 from .result import VerificationResult
@@ -205,9 +207,6 @@ class BaseProblemVerification(BaseVerification, ABC):
         *,
         deadline: float = float("inf"),
     ) -> VerificationResult | ResultStatus:
-        # oj depends on these verification models, so import it after initialization.
-        from competitive_verifier import oj  # noqa: PLC0415
-
         if not params:
             raise ValueError("ProblemVerification.run requires VerificationParams")
 
@@ -216,7 +215,7 @@ class BaseProblemVerification(BaseVerification, ABC):
             return ResultStatus.FAILURE
 
         c = ShellCommand.parse_command_like(self.command)
-        result = oj.test(
+        result = competitive_verifier.oj.test(
             problem=problem,
             command=c.command,
             env=c.env,
@@ -249,10 +248,7 @@ class ProblemVerification(BaseProblemVerification):
     """
 
     def _problem(self) -> TestCaseProvider | None:
-        # oj depends on these verification models, so import it after initialization.
-        from competitive_verifier.oj import problem_from_url  # noqa: PLC0415
-
-        return problem_from_url(self.problem)
+        return competitive_verifier.oj.problem_from_url(self.problem)
 
 
 class LocalProblemVerification(BaseProblemVerification):
@@ -273,10 +269,7 @@ class LocalProblemVerification(BaseProblemVerification):
     """
 
     def _problem(self) -> TestCaseProvider | None:
-        # oj depends on these verification models, so import it after initialization.
-        from competitive_verifier.oj import LocalProblem  # noqa: PLC0415
-
-        return LocalProblem(self.input)
+        return competitive_verifier.oj.LocalProblem(self.input)
 
     def run_compile_command(self, params: VerificationParams | None = None) -> bool:
         if self.tempdir is not None:
