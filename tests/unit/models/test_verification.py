@@ -26,8 +26,17 @@ from competitive_verifier.oj import LocalProblem, problem_from_url
 from competitive_verifier.oj.oj_test import OjTestArguments
 
 
+def _run_in_fresh_interpreter(program: str) -> None:
+    subprocess.run(
+        [sys.executable, "-c", program],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        check=True,
+        timeout=30,
+    )
+
+
 def test_local_verification_before_oj_import():
-    program = """\
+    _run_in_fresh_interpreter("""\
 import sys
 from competitive_verifier.models import LocalProblemVerification
 
@@ -35,8 +44,20 @@ assert "competitive_verifier.oj" not in sys.modules
 verification = LocalProblemVerification(input="cases", command="unused")
 verification.is_testdata_cached()
 assert "competitive_verifier.oj" in sys.modules
-"""
-    subprocess.run([sys.executable, "-c", program], check=True)
+""")
+
+
+def test_lazy_oj_package_export():
+    _run_in_fresh_interpreter("""\
+import sys as _sys
+import competitive_verifier as _package
+
+assert "oj" in dir(_package)
+assert "competitive_verifier.oj" not in _sys.modules
+from competitive_verifier import *
+assert {name for name in globals() if not name.startswith("_")} == {"oj"}
+assert oj is _sys.modules["competitive_verifier.oj"]
+""")
 
 
 def from_url_force(url: str):
