@@ -1,7 +1,7 @@
 import importlib.metadata
 from argparse import ArgumentParser as BaseParser
 from logging import getLogger
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, get_args
 
 from pydantic import Field, TypeAdapter
 
@@ -21,8 +21,7 @@ class HelpError(Exception):
 
 
 class NoSubcommand(BaseArguments):
-    # Pydantic's discriminated union requires Literal, including its None case.
-    subcommand: Literal[None] = None  # noqa: PYI061
+    subcommand: None = None
 
     def run(self) -> bool:
         raise HelpError

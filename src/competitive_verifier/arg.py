@@ -4,7 +4,7 @@ import pathlib
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser
 from logging import getLogger
-from typing import TYPE_CHECKING, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, TypedDict, get_args
 
 from pydantic import BaseModel, Field
 
@@ -31,10 +31,12 @@ class BaseArguments(ABC, BaseModel):
     @classmethod
     def get_subcommand_info(cls) -> _SubcommandInfo | None:
         f = cls.model_fields.get("subcommand")
-        if f is None or (subcommand := get_args(f.annotation)[0]) is None:
+        if f is None:
             return None
-
-        return {"name": cast("str", subcommand), "help": f.description}
+        tags = get_args(f.annotation)
+        if not tags or not isinstance(tags[0], str):
+            return None
+        return {"name": tags[0], "help": f.description}
 
     @abstractmethod
     def run(self) -> bool: ...

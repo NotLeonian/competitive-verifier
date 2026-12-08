@@ -6,13 +6,16 @@ from competitive_verifier.log import GitHubMessageParams
 
 
 @dataclass
-class LogComparer:  # noqa: PLW1641
-    # dataclass makes this mutable comparison helper unhashable (__hash__ = None).
+class _LogFields:
     message: str
     level: int | None = None
     args: tuple[object, ...] | Mapping[str, object] | None = None
     name: str | None = None
     github: GitHubMessageParams | None = None
+
+
+class LogComparer(_LogFields):
+    __hash__ = _LogFields.__hash__
 
     def fill(self, other: "LogComparer") -> "LogComparer":
         other_dict = {
