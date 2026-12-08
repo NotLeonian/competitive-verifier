@@ -11,9 +11,10 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import dataclass
 from logging import getLogger
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
 
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
@@ -47,35 +48,50 @@ class OjExecInfo:
     """The returncode of the executed command"""
 
 
+if sys.platform == "win32":
+    from ._windows_job import popen as _popen_command
+else:
+
+    @contextlib.contextmanager
+    def _popen_command(
+        command: list[str],
+        *,
+        env: dict[str, str] | None,
+        stdin: BinaryIO | int | None,
+        stderr: TextIO,
+    ) -> Generator[subprocess.Popen[str], None, None]:
+        with subprocess.Popen(
+            command,
+            env=env,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            encoding="utf-8",
+            start_new_session=True,
+        ) as proc:
+            try:
+                yield proc
+            finally:
+                # The group can outlive its leader when the command spawns children.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+
 def run_command(
     command: list[str],
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
     timeout: float | None,
-    start_new_session: bool,
 ) -> tuple[str, int] | tuple[None, None]:
     """Run `command` and return (stdout, returncode)."""
-    with subprocess.Popen(
-        command,
-        env=env,
-        stdin=stdin,
-        stdout=subprocess.PIPE,
-        stderr=sys.stderr,
-        encoding="utf-8",
-        start_new_session=start_new_session,
-    ) as proc:
+    with _popen_command(command, env=env, stdin=stdin, stderr=sys.stderr) as proc:
         try:
             stdout, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             return None, None
         else:
             return stdout, proc.returncode
-        finally:
-            if start_new_session and sys.platform != "win32":
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-            proc.kill()
 
 
 def measure_command(
@@ -101,17 +117,12 @@ def measure_command(
         if env is not None:
             env = os.environ | env
 
-        # We need kill processes called from the "time" command using process groups. Without this, orphans spawn. see https://github.com/kmyk/online-judge-tools/issues/640
-        # Do not use GNU time on Windows.
-        start_new_session = gw.gnu_time is not None
-
         try:
             answer, returncode = run_command(
                 argv,
                 env=env,
                 stdin=stdin,
                 timeout=timeout,
-                start_new_session=start_new_session,
             )
         except Exception as e:
             logger.exception(

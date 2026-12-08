@@ -1,7 +1,10 @@
 import logging
 import os
 import pathlib
+import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from itertools import chain
 from subprocess import TimeoutExpired
@@ -999,7 +1002,7 @@ def test_single_case_error(
             ]
         with subtests.test(msg="Exception"):
             caplog.clear()
-            mocker.patch("subprocess.Popen", side_effect=Exception)
+            mocker.patch(f"{OJ_TEST_MODULE}._popen_command", side_effect=Exception)
             assert (
                 single_case(
                     "error",
@@ -1154,12 +1157,6 @@ def test_timeout(
 
 
 @dataclass
-class MockRun:
-    popen: "MockType"
-    killpg: "MockType"
-
-
-@dataclass
 class MockProcResult:
     returncode: int
     stdout: str = ""
@@ -1176,29 +1173,19 @@ class TestMeasureCommand:
         if ret is None:
             ret = MockProcResult(returncode=0)
 
-        killpg = (
-            mocker.MagicMock() if sys.platform == "win32" else mocker.patch("os.killpg")
-        )
-
         mock_proc = mocker.MagicMock()
         mock_proc.__enter__.return_value = mock_proc
-        popen = mocker.patch("subprocess.Popen", return_value=mock_proc)
+        popen = mocker.patch(f"{OJ_TEST_MODULE}._popen_command", return_value=mock_proc)
 
         if isinstance(ret, MockProcResult):
             mock_proc.communicate.return_value = (ret.stdout, "")
             mock_proc.returncode = ret.returncode
         elif isinstance(ret, Exception):
-            mock_proc.communicate.side_effect = [
-                ret,
-                ("", "killed"),
-            ]
+            mock_proc.communicate.side_effect = ret
         else:
             raise NotImplementedError
 
-        return MockRun(
-            popen=popen,
-            killpg=killpg,
-        )
+        return popen
 
     test_proc_results: ClassVar[
         list[tuple[MockProcResult | TimeoutExpired, OjExecInfo]]
@@ -1218,33 +1205,26 @@ class TestMeasureCommand:
     ]
 
     @pytest.mark.usefixtures("mock_perf_counter")
-    @pytest.mark.parametrize(
-        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
-    )
-    def test_result_gnu_time_false(self, mock_run: MockRun, expected: OjExecInfo):
-        assert measure_command("dummy_command", gnu_time=False) == expected
-        assert mock_run.popen.call_args.args == (["dummy_command"],)
-        assert mock_run.popen.call_args.kwargs["start_new_session"] is False
-        mock_run.killpg.assert_not_called()
-
-    @pytest.mark.usefixtures("mock_perf_counter")
+    @pytest.mark.parametrize("gnu_time", [False, True], ids=["disabled", "unavailable"])
     @pytest.mark.parametrize(
         ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
     )
     def test_result_without_gnu_time(
         self,
         mocker: MockerFixture,
-        mock_run: MockRun,
+        mock_run: MockType,
         expected: OjExecInfo,
+        gnu_time: bool,
     ):
-        mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
-        assert measure_command("dummy_command", gnu_time=True) == expected
-        assert mock_run.popen.call_args.args == (["dummy_command"],)
-        assert mock_run.popen.call_args.kwargs["start_new_session"] is False
-        mock_run.killpg.assert_not_called()
+        time_command = mocker.patch(
+            "competitive_verifier.oj.gnu.time_command", return_value=None
+        )
+        assert measure_command("dummy_command", gnu_time=gnu_time) == expected
+        assert mock_run.call_args.args == (["dummy_command"],)
+        assert time_command.called == gnu_time
 
     @pytest.mark.skipif(
-        sys.platform == "win32", reason="Windows doesn't have os.killpg"
+        sys.platform == "win32", reason="GNU time is disabled on Windows"
     )
     @pytest.mark.usefixtures("mock_perf_counter")
     @pytest.mark.parametrize(
@@ -1253,7 +1233,7 @@ class TestMeasureCommand:
     def test_result_with_gnu_time(
         self,
         mocker: MockerFixture,
-        mock_run: MockRun,
+        mock_run: MockType,
         expected: OjExecInfo,
         testtemp: pathlib.Path,
     ):
@@ -1267,7 +1247,7 @@ class TestMeasureCommand:
         assert measure_command("dummy_command", gnu_time=True) == replace(
             expected, memory=22.5
         )
-        assert mock_run.popen.call_args.args == (
+        assert mock_run.call_args.args == (
             [
                 "dummy_time",
                 "-f",
@@ -1278,8 +1258,59 @@ class TestMeasureCommand:
                 "dummy_command",
             ],
         )
-        assert mock_run.popen.call_args.kwargs["start_new_session"] is True
-        mock_run.killpg.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("wait_for_child", "gnu_time"),
+        [(True, True), (False, False)],
+        ids=["timeout-without-gnu-time", "normal-exit-with-gnu-time-disabled"],
+    )
+    def test_terminates_descendants(
+        self, wait_for_child: bool, gnu_time: bool, mocker: MockerFixture
+    ):
+        mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
+        descendant = (
+            "import socket, sys\n"
+            "with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as peer:\n"
+            "    peer.recv(1)\n"
+            "    print('ready', flush=True)\n"
+            "    peer.recv(1)\n"
+        )
+        # The foreground command either waits with stdout inherited, or exits as
+        # soon as the background process is ready, without leaving stdout open.
+        foreground = (
+            "import subprocess, sys\n"
+            "command = [sys.executable, '-c', sys.argv[1], sys.argv[2]]\n"
+            + (
+                "subprocess.run(command, check=True)"
+                if wait_for_child
+                else "p = subprocess.Popen(command, stdout=subprocess.PIPE)\n"
+                "print(p.stdout.readline().decode().strip())"
+            )
+        )
+
+        with (
+            socket.create_server(("127.0.0.1", 0)) as server,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            server.settimeout(10)
+            port = str(server.getsockname()[1])
+            result = pool.submit(
+                measure_command,
+                [sys.executable, "-c", foreground, descendant, port],
+                timeout=3 if wait_for_child else 10,
+                gnu_time=gnu_time,
+            )
+            peer, _ = server.accept()
+            with peer:
+                peer.sendall(b"!")
+                measured = result.result(timeout=10)
+                assert (measured.answer, measured.returncode) == (
+                    (None, None) if wait_for_child else ("ready\n", 0)
+                )
+                # A surviving descendant would keep waiting on this connection.
+                peer.settimeout(2)
+                with suppress(ConnectionResetError):
+                    assert peer.recv(1) == b""
 
     @pytest.mark.parametrize(
         ("cmd", "expected"),
@@ -1292,10 +1323,10 @@ class TestMeasureCommand:
         self,
         cmd: str | list[str],
         expected: list[str],
-        mock_run: MockRun,
+        mock_run: MockType,
     ):
         measure_command(cmd, gnu_time=False)
-        assert mock_run.popen.call_args.args == (expected,)
+        assert mock_run.call_args.args == (expected,)
 
     @pytest.mark.parametrize(
         ("env", "expected_env"),
@@ -1323,13 +1354,13 @@ class TestMeasureCommand:
         env: dict[str, str] | None,
         expected_env: dict[str, str],
         mocker: MockerFixture,
-        mock_run: MockRun,
+        mock_run: MockType,
     ):
         mocker.patch.dict(os.environ, {"FOO": "1", "BAR": "2"}, clear=True)
         measure_command("dummy_command -- a", env=env, gnu_time=False)
 
-        mock_run.popen.assert_called_once()
-        assert mock_run.popen.call_args.kwargs["env"] == expected_env
+        mock_run.assert_called_once()
+        assert mock_run.call_args.kwargs["env"] == expected_env
 
 
 test_oj_test_params: dict[str, tuple[dict[str, Any], OjTestArguments]] = {
