@@ -1,14 +1,14 @@
 import logging
 import os
 import pathlib
+import signal
 import socket
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from itertools import chain
-from subprocess import TimeoutExpired
-from typing import Any, ClassVar, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
 from pytest_mock import MockerFixture, MockType
@@ -33,6 +33,7 @@ from competitive_verifier.oj.oj_test import (
     OjTestResult,
     gnu_time_message,
     measure_command,
+    run_command,
     single_case,
     special_judge,
     summarize,
@@ -43,6 +44,9 @@ from competitive_verifier.oj.problem import (
     YukicoderProblem,
 )
 from tests import LogComparer
+
+if TYPE_CHECKING or sys.platform == "linux":
+    from competitive_verifier.oj import _linux_run
 
 OJ_TEST_MODULE = "competitive_verifier.oj.oj_test"
 
@@ -1002,7 +1006,7 @@ def test_single_case_error(
             ]
         with subtests.test(msg="Exception"):
             caplog.clear()
-            mocker.patch(f"{OJ_TEST_MODULE}._popen_command", side_effect=Exception)
+            mocker.patch(f"{OJ_TEST_MODULE}._run_timed_command", side_effect=Exception)
             assert (
                 single_case(
                     "error",
@@ -1156,59 +1160,34 @@ def test_timeout(
     assert single_case_mock.call_count == 3
 
 
-@dataclass
-class MockProcResult:
-    returncode: int
-    stdout: str = ""
-
-
 class TestMeasureCommand:
     @pytest.fixture
-    def mock_run(self, mocker: MockerFixture, request: pytest.FixtureRequest):
+    def mock_run(self, mocker: MockerFixture):
         def which(cmd: str) -> str | None:
             return cmd if cmd == "dummy_command" else None
 
         mocker.patch("shutil.which", side_effect=which)
-        ret = getattr(request, "param", None)
-        if ret is None:
-            ret = MockProcResult(returncode=0)
+        return mocker.patch(
+            f"{OJ_TEST_MODULE}._run_timed_command", return_value=("", 0, 1.0)
+        )
 
-        mock_proc = mocker.MagicMock()
-        mock_proc.__enter__.return_value = mock_proc
-        popen = mocker.patch(f"{OJ_TEST_MODULE}._popen_command", return_value=mock_proc)
-
-        if isinstance(ret, MockProcResult):
-            mock_proc.communicate.return_value = (ret.stdout, "")
-            mock_proc.returncode = ret.returncode
-        elif isinstance(ret, Exception):
-            mock_proc.communicate.side_effect = ret
-        else:
-            raise NotImplementedError
-
-        return popen
-
-    test_proc_results: ClassVar[
-        list[tuple[MockProcResult | TimeoutExpired, OjExecInfo]]
-    ] = [
-        (
-            MockProcResult(returncode=0, stdout="ABC\n"),
+    @pytest.fixture(
+        params=[
             OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=0),
-        ),
-        (
-            MockProcResult(returncode=1, stdout="ABC\n"),
             OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=1),
-        ),
-        (
-            TimeoutExpired("dummy_command 1", timeout=2, output="ABC\n"),
             OjExecInfo(answer=None, elapsed=1.0, memory=None, returncode=None),
-        ),
-    ]
-
-    @pytest.mark.usefixtures("mock_perf_counter")
-    @pytest.mark.parametrize("gnu_time", [False, True], ids=["disabled", "unavailable"])
-    @pytest.mark.parametrize(
-        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
+        ],
+        ids=["success", "error", "timeout"],
     )
+    def expected(
+        self, request: pytest.FixtureRequest, mock_run: MockType
+    ) -> OjExecInfo:
+        result = request.param
+        assert isinstance(result, OjExecInfo)
+        mock_run.return_value = (result.answer, result.returncode, result.elapsed)
+        return result
+
+    @pytest.mark.parametrize("gnu_time", [False, True], ids=["disabled", "unavailable"])
     def test_result_without_gnu_time(
         self,
         mocker: MockerFixture,
@@ -1225,10 +1204,6 @@ class TestMeasureCommand:
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="GNU time is disabled on Windows"
-    )
-    @pytest.mark.usefixtures("mock_perf_counter")
-    @pytest.mark.parametrize(
-        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
     )
     def test_result_with_gnu_time(
         self,
@@ -1259,32 +1234,142 @@ class TestMeasureCommand:
             ],
         )
 
+    def test_command_io_and_returncode(self, tmp_path: pathlib.Path):
+        input_path = tmp_path / "input.txt"
+        input_path.write_bytes(b"hello\n")
+        program = (
+            "import os, sys\n"
+            "line = os.environ['CV_TEST_PREFIX'] + sys.stdin.readline().strip()\n"
+            "sys.stdout.buffer.write((line + '\\r\\nsecond\\rthird\\n').encode('utf-8'))\n"
+            "sys.exit(17)"
+        )
+        with input_path.open("rb") as stdin:
+            measured = measure_command(
+                [sys.executable, "-c", program],
+                stdin=stdin,
+                env={"CV_TEST_PREFIX": "input: "},
+                timeout=10,
+            )
+        assert (measured.answer, measured.returncode) == (
+            "input: hello\nsecond\nthird\n",
+            17,
+        )
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal exit codes")
+    def test_signal_returncode(self):
+        program = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
+        measured = measure_command([sys.executable, "-c", program], timeout=10)
+        assert (measured.answer, measured.returncode) == ("", -signal.SIGTERM)
+
+    def test_failed_exec(self, tmp_path: pathlib.Path):
+        with pytest.raises(FileNotFoundError):
+            run_command([str(tmp_path / "missing")], env=None, stdin=None, timeout=10)
+
+    def test_linux_fallback_only_before_launch(
+        self,
+        tmp_path: pathlib.Path,
+        mocker: MockerFixture,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        if sys.platform != "linux":
+            pytest.skip("requires the Linux supervisor")
+        unavailable = _linux_run.SubreaperUnavailableError(
+            "subreaper is unavailable for this test"
+        )
+        supervise = mocker.patch.object(_linux_run, "run", side_effect=unavailable)
+        launches = tmp_path / "launches"
+        program = (
+            "import os, sys\n"
+            "with open(sys.argv[1], 'a') as log: log.write('ran\\n')\n"
+            "print(os.getsid(0) == os.getpid())"
+        )
+        command = [sys.executable, "-c", program, str(launches)]
+        assert run_command(command, env=None, stdin=None, timeout=10) == ("True\n", 0)
+        assert any(
+            record.levelno == logging.WARNING
+            and str(unavailable) in record.getMessage()
+            for record in caplog.records
+        )
+
+        supervise.side_effect = RuntimeError("lost supervisor result")
+        with pytest.raises(RuntimeError, match="lost supervisor result"):
+            run_command(command, env=None, stdin=None, timeout=10)
+        assert launches.read_text(encoding="ascii").splitlines() == ["ran"]
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux supervisor")
+    def test_timeout_discards_incomplete_utf8(self, tmp_path: pathlib.Path):
+        started = tmp_path / "started"
+        program = (
+            "import os, pathlib, sys, time\n"
+            "os.write(1, b'\\xe3')\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "time.sleep(30)"
+        )
+        assert run_command(
+            [sys.executable, "-c", program, str(started)],
+            env=None,
+            stdin=None,
+            timeout=1,
+        ) == (None, None)
+        assert started.exists()
+
     @pytest.mark.parametrize(
-        ("wait_for_child", "gnu_time"),
-        [(True, True), (False, False)],
-        ids=["timeout-without-gnu-time", "normal-exit-with-gnu-time-disabled"],
+        "new_session",
+        [
+            False,
+            pytest.param(
+                True,
+                marks=pytest.mark.skipif(
+                    sys.platform != "linux", reason="requires Linux descendant tracking"
+                ),
+            ),
+        ],
+        ids=["same-session", "new-session"],
+    )
+    @pytest.mark.parametrize(
+        ("wait_for_child", "gnu_time", "inherit_stdout"),
+        [
+            pytest.param(True, True, True, id="timeout-without-gnu-time"),
+            pytest.param(False, False, False, id="normal-exit-with-gnu-time-disabled"),
+            pytest.param(
+                False,
+                False,
+                True,
+                id="normal-exit-with-stdout-open",
+                marks=pytest.mark.skipif(
+                    sys.platform != "linux", reason="requires Linux descendant tracking"
+                ),
+            ),
+        ],
     )
     def test_terminates_descendants(
-        self, wait_for_child: bool, gnu_time: bool, mocker: MockerFixture
+        self,
+        wait_for_child: bool,
+        gnu_time: bool,
+        new_session: bool,
+        inherit_stdout: bool,
+        mocker: MockerFixture,
     ):
         mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
         descendant = (
             "import socket, sys\n"
             "with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as peer:\n"
             "    peer.recv(1)\n"
-            "    print('ready', flush=True)\n"
+            "    print('ready', file=sys.stderr, flush=True)\n"
             "    peer.recv(1)\n"
         )
-        # The foreground command either waits with stdout inherited, or exits as
-        # soon as the background process is ready, without leaving stdout open.
+        # In the normal-exit cases, stderr signals readiness independently of
+        # whether the background process keeps the measured stdout pipe open.
         foreground = (
             "import subprocess, sys\n"
             "command = [sys.executable, '-c', sys.argv[1], sys.argv[2]]\n"
+            f"new_session = {new_session!r}\n"
+            f"stdout = None if {inherit_stdout!r} else subprocess.DEVNULL\n"
             + (
-                "subprocess.run(command, check=True)"
+                "subprocess.run(command, start_new_session=new_session, check=True)"
                 if wait_for_child
-                else "p = subprocess.Popen(command, stdout=subprocess.PIPE)\n"
-                "print(p.stdout.readline().decode().strip())"
+                else "p = subprocess.Popen(command, start_new_session=new_session, stdout=stdout, stderr=subprocess.PIPE)\n"
+                "print(p.stderr.readline().decode().strip())"
             )
         )
 
@@ -1311,6 +1396,32 @@ class TestMeasureCommand:
                 peer.settimeout(2)
                 with suppress(ConnectionResetError):
                     assert peer.recv(1) == b""
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="requires Linux descendant tracking"
+    )
+    def test_parallel_commands_clean_up_independently(self):
+        waiting = (
+            "import socket, sys\n"
+            "with socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as peer:\n"
+            "    print(peer.recv(1).decode())\n"
+        )
+        with (
+            socket.create_server(("127.0.0.1", 0)) as server,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            server.settimeout(10)
+            port = str(server.getsockname()[1])
+            first = pool.submit(
+                measure_command, [sys.executable, "-c", waiting, port], timeout=10
+            )
+            peer, _ = server.accept()
+            with peer:
+                second = measure_command([sys.executable, "-c", "pass"], timeout=5)
+                assert second.returncode == 0
+                peer.sendall(b"!")
+                measured = first.result(timeout=10)
+                assert (measured.answer, measured.returncode) == ("!\n", 0)
 
     @pytest.mark.parametrize(
         ("cmd", "expected"),

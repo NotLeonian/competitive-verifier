@@ -29,6 +29,9 @@ from competitive_verifier.models import (
 from . import gnu
 from .format import Printer, green, red
 
+if sys.platform == "linux":
+    from . import _linux_run
+
 logger = getLogger(__name__)
 
 
@@ -72,9 +75,35 @@ else:
             try:
                 yield proc
             finally:
-                # The group can outlive its leader when the command spawns children.
+                # The group can outlive its leader. Descendants that changed
+                # sessions are outside the reach of this fallback.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _run_timed_command(
+    command: list[str],
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    timeout: float | None,
+) -> tuple[str, int, float] | tuple[None, None, float]:
+    if sys.platform == "linux":
+        try:
+            return _linux_run.run(command, env=env, stdin=stdin, timeout=timeout)
+        except _linux_run.SubreaperUnavailableError as error:
+            logger.warning(
+                "Only the original process group can be cleaned up because Linux "
+                "descendant tracking is unavailable: %s",
+                error,
+            )
+    begin = time.perf_counter()
+    try:
+        with _popen_command(command, env=env, stdin=stdin, stderr=sys.stderr) as proc:
+            stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, None, time.perf_counter() - begin
+    return stdout, proc.returncode, time.perf_counter() - begin
 
 
 def run_command(
@@ -85,13 +114,7 @@ def run_command(
     timeout: float | None,
 ) -> tuple[str, int] | tuple[None, None]:
     """Run `command` and return (stdout, returncode)."""
-    with _popen_command(command, env=env, stdin=stdin, stderr=sys.stderr) as proc:
-        try:
-            stdout, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return None, None
-        else:
-            return stdout, proc.returncode
+    return _run_timed_command(command, env=env, stdin=stdin, timeout=timeout)[:2]
 
 
 def measure_command(
@@ -112,13 +135,11 @@ def measure_command(
             raise CaseExecutionError
 
         argv = gw.get_command(argv)
-        begin = time.perf_counter()
-
         if env is not None:
             env = os.environ | env
 
         try:
-            answer, returncode = run_command(
+            answer, returncode, elapsed = _run_timed_command(
                 argv,
                 env=env,
                 stdin=stdin,
@@ -132,10 +153,9 @@ def measure_command(
             )
             raise CaseExecutionError from e
 
-        end = time.perf_counter()
         return OjExecInfo(
             answer=answer,
-            elapsed=end - begin,
+            elapsed=elapsed,
             memory=gw.get_memory(),
             returncode=returncode,
         )
