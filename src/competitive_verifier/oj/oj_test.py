@@ -1,9 +1,11 @@
+import contextlib
 import math
 import os
 import pathlib
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,37 @@ class OjExecInfo:
     """The returncode of the executed command"""
 
 
+def run_command(
+    command: list[str],
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    timeout: float | None,
+    start_new_session: bool,
+) -> tuple[str, int] | tuple[None, None]:
+    """Run `command` and return (stdout, returncode)."""
+    with subprocess.Popen(
+        command,
+        env=env,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        encoding="utf-8",
+        start_new_session=start_new_session,
+    ) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None, None
+        else:
+            return stdout, proc.returncode
+        finally:
+            if start_new_session and sys.platform != "win32":
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+
+
 def measure_command(
     command: list[str] | str,
     *,
@@ -53,45 +86,37 @@ def measure_command(
     timeout: float | None = None,
     gnu_time: bool = False,
 ) -> OjExecInfo:
-    if isinstance(command, str):
-        command = shlex.split(command)
+    argv = shlex.split(command) if isinstance(command, str) else command
 
-    if len(command) == 0:
+    if not argv:
         raise CaseExecutionError
 
     with gnu.GnuTimeWrapper(enabled=gnu_time) as gw:
-        if shutil.which(command[0]) is None:
+        if shutil.which(argv[0]) is None:
             raise CaseExecutionError
 
-        command = gw.get_command(command)
+        argv = gw.get_command(argv)
         begin = time.perf_counter()
 
+        if env is not None:
+            env = os.environ | env
+
         # We need kill processes called from the "time" command using process groups. Without this, orphans spawn. see https://github.com/kmyk/online-judge-tools/issues/640
+        # Do not use GNU time on Windows.
         start_new_session = gw.gnu_time is not None
 
         try:
-            if env is not None:
-                env = os.environ | env
-            proc = subprocess.run(
-                command,
+            answer, returncode = run_command(
+                argv,
                 env=env,
-                timeout=timeout,
                 stdin=stdin,
-                stdout=subprocess.PIPE,
-                stderr=sys.stderr,
-                encoding="utf-8",
+                timeout=timeout,
                 start_new_session=start_new_session,
-                check=False,
             )
-            answer = proc.stdout
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            answer = None
-            returncode = None
         except Exception as e:
             logger.exception(
                 "'%s' is not executable.",
-                command,
+                argv,
                 extra={"github": GitHubMessageParams()},
             )
             raise CaseExecutionError from e

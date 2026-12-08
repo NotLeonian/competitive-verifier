@@ -1,11 +1,11 @@
 import logging
 import os
 import pathlib
-from dataclasses import replace
+import sys
+from dataclasses import dataclass, replace
 from itertools import chain
-from subprocess import CompletedProcess, TimeoutExpired
-from typing import Any, NamedTuple, cast
-from unittest import mock
+from subprocess import TimeoutExpired
+from typing import Any, ClassVar, NamedTuple, cast
 
 import pytest
 from pytest_mock import MockerFixture, MockType
@@ -1153,6 +1153,18 @@ def test_timeout(
     assert single_case_mock.call_count == 3
 
 
+@dataclass
+class MockRun:
+    popen: "MockType"
+    killpg: "MockType"
+
+
+@dataclass
+class MockProcResult:
+    returncode: int
+    stdout: str = ""
+
+
 class TestMeasureCommand:
     @pytest.fixture
     def mock_run(self, mocker: MockerFixture, request: pytest.FixtureRequest):
@@ -1162,81 +1174,112 @@ class TestMeasureCommand:
         mocker.patch("shutil.which", side_effect=which)
         ret = getattr(request, "param", None)
         if ret is None:
-            ret = CompletedProcess[str]("dummy_command 1", returncode=0)
+            ret = MockProcResult(returncode=0)
 
-        if isinstance(ret, CompletedProcess):
-            return mocker.patch("subprocess.run", return_value=ret)
-        if isinstance(ret, Exception):
-            return mocker.patch("subprocess.run", side_effect=ret)
-        raise NotImplementedError
+        killpg = (
+            mocker.MagicMock() if sys.platform == "win32" else mocker.patch("os.killpg")
+        )
+
+        mock_proc = mocker.MagicMock()
+        mock_proc.__enter__.return_value = mock_proc
+        popen = mocker.patch("subprocess.Popen", return_value=mock_proc)
+
+        if isinstance(ret, MockProcResult):
+            mock_proc.communicate.return_value = (ret.stdout, "")
+            mock_proc.returncode = ret.returncode
+        elif isinstance(ret, Exception):
+            mock_proc.communicate.side_effect = [
+                ret,
+                ("", "killed"),
+            ]
+        else:
+            raise NotImplementedError
+
+        return MockRun(
+            popen=popen,
+            killpg=killpg,
+        )
+
+    test_proc_results: ClassVar[
+        list[tuple[MockProcResult | TimeoutExpired, OjExecInfo]]
+    ] = [
+        (
+            MockProcResult(returncode=0, stdout="ABC\n"),
+            OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=0),
+        ),
+        (
+            MockProcResult(returncode=1, stdout="ABC\n"),
+            OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=1),
+        ),
+        (
+            TimeoutExpired("dummy_command 1", timeout=2, output="ABC\n"),
+            OjExecInfo(answer=None, elapsed=1.0, memory=None, returncode=None),
+        ),
+    ]
 
     @pytest.mark.usefixtures("mock_perf_counter")
     @pytest.mark.parametrize(
-        ("mock_run", "expected"),
-        [
-            (
-                CompletedProcess[str]("dummy_command 1", returncode=0, stdout="ABC\n"),
-                OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=0),
-            ),
-            (
-                CompletedProcess[str]("dummy_command 1", returncode=1, stdout="ABC\n"),
-                OjExecInfo(answer="ABC\n", elapsed=1.0, memory=None, returncode=1),
-            ),
-            (
-                TimeoutExpired("dummy_command 1", timeout=2, output="ABC\n"),
-                OjExecInfo(answer=None, elapsed=1.0, memory=None, returncode=None),
-            ),
-        ],
-        indirect=["mock_run"],
+        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
     )
-    def test_result(
+    def test_result_gnu_time_false(self, mock_run: MockRun, expected: OjExecInfo):
+        assert measure_command("dummy_command", gnu_time=False) == expected
+        assert mock_run.popen.call_args.args == (["dummy_command"],)
+        assert mock_run.popen.call_args.kwargs["start_new_session"] is False
+        mock_run.killpg.assert_not_called()
+
+    @pytest.mark.usefixtures("mock_perf_counter")
+    @pytest.mark.parametrize(
+        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
+    )
+    def test_result_without_gnu_time(
         self,
+        mocker: MockerFixture,
+        mock_run: MockRun,
         expected: OjExecInfo,
-        mock_run: MockType,
-        testtemp: pathlib.Path,
-        subtests: pytest.Subtests,
     ):
-        with subtests.test(msg="gnu_time=False"):
-            assert measure_command("dummy_command", gnu_time=False) == expected
-            assert mock_run.call_args.args == (["dummy_command"],)
-            assert mock_run.call_args.kwargs["start_new_session"] is False
-            mock_run.reset_mock()
+        mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
+        assert measure_command("dummy_command", gnu_time=True) == expected
+        assert mock_run.popen.call_args.args == (["dummy_command"],)
+        assert mock_run.popen.call_args.kwargs["start_new_session"] is False
+        mock_run.killpg.assert_not_called()
 
-        with (
-            subtests.test(msg="gnu_time=True but no gnu_time"),
-            mock.patch("competitive_verifier.oj.gnu.time_command", return_value=None),
-        ):
-            assert measure_command("dummy_command", gnu_time=True) == expected
-            assert mock_run.call_args.args == (["dummy_command"],)
-            assert mock_run.call_args.kwargs["start_new_session"] is False
-            mock_run.reset_mock()
-
-        with (
-            subtests.test(msg="gnu_time=True"),
-            mock.patch(
-                "competitive_verifier.oj.gnu.time_command", return_value="dummy_time"
-            ),
-            mock.patch(
-                "competitive_verifier.oj.gnu._GnuTimeRunnerImpl.get_memory",
-                return_value=22.5,
-            ),
-        ):
-            assert measure_command("dummy_command", gnu_time=True) == replace(
-                expected, memory=22.5
-            )
-            assert mock_run.call_args.args == (
-                [
-                    "dummy_time",
-                    "-f",
-                    "%M",
-                    "-o",
-                    str(testtemp / "1" / "gnu_time_report.txt"),
-                    "--",
-                    "dummy_command",
-                ],
-            )
-            assert mock_run.call_args.kwargs["start_new_session"] is True
-            mock_run.reset_mock()
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows doesn't have os.killpg"
+    )
+    @pytest.mark.usefixtures("mock_perf_counter")
+    @pytest.mark.parametrize(
+        ("mock_run", "expected"), test_proc_results, indirect=["mock_run"]
+    )
+    def test_result_with_gnu_time(
+        self,
+        mocker: MockerFixture,
+        mock_run: MockRun,
+        expected: OjExecInfo,
+        testtemp: pathlib.Path,
+    ):
+        mocker.patch(
+            "competitive_verifier.oj.gnu.time_command", return_value="dummy_time"
+        )
+        mocker.patch(
+            "competitive_verifier.oj.gnu._GnuTimeRunnerImpl.get_memory",
+            return_value=22.5,
+        )
+        assert measure_command("dummy_command", gnu_time=True) == replace(
+            expected, memory=22.5
+        )
+        assert mock_run.popen.call_args.args == (
+            [
+                "dummy_time",
+                "-f",
+                "%M",
+                "-o",
+                str(testtemp / "1" / "gnu_time_report.txt"),
+                "--",
+                "dummy_command",
+            ],
+        )
+        assert mock_run.popen.call_args.kwargs["start_new_session"] is True
+        mock_run.killpg.assert_called_once()
 
     @pytest.mark.parametrize(
         ("cmd", "expected"),
@@ -1249,10 +1292,10 @@ class TestMeasureCommand:
         self,
         cmd: str | list[str],
         expected: list[str],
-        mock_run: MockType,
+        mock_run: MockRun,
     ):
         measure_command(cmd, gnu_time=False)
-        assert mock_run.call_args.args == (expected,)
+        assert mock_run.popen.call_args.args == (expected,)
 
     @pytest.mark.parametrize(
         ("env", "expected_env"),
@@ -1280,13 +1323,13 @@ class TestMeasureCommand:
         env: dict[str, str] | None,
         expected_env: dict[str, str],
         mocker: MockerFixture,
-        mock_run: MockType,
+        mock_run: MockRun,
     ):
         mocker.patch.dict(os.environ, {"FOO": "1", "BAR": "2"}, clear=True)
         measure_command("dummy_command -- a", env=env, gnu_time=False)
 
-        mock_run.assert_called_once()
-        assert mock_run.call_args.kwargs["env"] == expected_env
+        mock_run.popen.assert_called_once()
+        assert mock_run.popen.call_args.kwargs["env"] == expected_env
 
 
 test_oj_test_params: dict[str, tuple[dict[str, Any], OjTestArguments]] = {

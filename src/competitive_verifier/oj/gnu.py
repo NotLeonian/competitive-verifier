@@ -87,6 +87,9 @@ class GnuTimeWrapper(contextlib.AbstractContextManager["GnuTimeRunner"]):
 
 @cache
 def time_command() -> str | None:
+    if os.name == "nt":
+        return None
+
     cmds = ["time", "gtime"]
     if os.name == "posix":
         cmds += ["/bin/time", "/usr/bin/time"]

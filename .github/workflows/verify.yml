@@ -23,6 +23,20 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       coverage: ${{ github.event_name != 'pull_request' }}
+
+  all-test:
+    name: All tests
+    if: always()
+    runs-on: ubuntu-slim
+    needs: test
+    steps:
+      - name: tests are not success
+        if: needs.test.result != 'success'
+        run: |
+          echo "Matrix test job failed or was cancelled (result: ${{ needs.test.result }})"
+          exit 1
+      - run: echo "All tests passed"
+
   verify-external:
     runs-on: ubuntu-latest
     steps:
@@ -88,7 +102,7 @@ jobs:
 
   docs-and-check:
     runs-on: ubuntu-latest
-    needs: [verify-external, verify-single]
+    needs: [verify-external, verify-single, test]
     outputs:
       upload-pages: ${{steps.upload-pages.outcome == 'success'}}
     steps:
@@ -154,7 +168,7 @@ jobs:
         with:
           verify-result: .artifacts/Result-*/result.json
   deploy:
-    if: (success() || failure()) && github.ref == 'refs/heads/main'
+    if: (success() || failure()) && github.ref == 'refs/heads/main' && needs.docs-and-check.outputs.upload-pages == 'true'
     needs: docs-and-check
     environment:
       name: ${{ vars.PAGES_ENVIRONMENT_NAME || 'github-pages' }}
