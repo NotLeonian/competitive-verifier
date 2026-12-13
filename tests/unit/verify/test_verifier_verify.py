@@ -12,6 +12,7 @@ from pytest_mock import MockerFixture, MockType
 from competitive_verifier.config import COMPETITIVE_VERIFY_CONFIG_PATH
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
+    CommandVerification,
     ConstVerification,
     FileResult,
     LocalProblemVerification,
@@ -58,6 +59,7 @@ class MockVerifier(BaseVerifier):
         prev_result: VerifyCommandResult | None = None,
         split_state: SplitState | None = None,
         file_hashes: dict[str, str] | None = None,
+        download: bool = False,
         change_detection: ChangeDetection = "timestamp",
     ) -> None:
         super().__init__(
@@ -66,6 +68,7 @@ class MockVerifier(BaseVerifier):
             prev_result=prev_result,
             split_state=split_state,
             change_detection=change_detection,
+            download=download,
             default_tle=10,
             default_mle=256,
             timeout=10,
@@ -464,9 +467,130 @@ def test_verify(
     mocker: MockerFixture,
 ):
     mocker.patch.object(pathlib.Path, "exists", return_value=True)
-    assert verifier.verify(download=False) == VerifyCommandResult.model_validate(
-        expected
+    assert verifier.verify() == VerifyCommandResult.model_validate(expected)
+
+
+@pytest.mark.parametrize("download", [True, False])
+@pytest.mark.parametrize("valid_cache_job", [1, 2])
+def test_split_ownership_precedes_local_cache_checks(
+    testtemp: pathlib.Path,
+    mocker: MockerFixture,
+    download: bool,
+    valid_cache_job: int,
+):
+    aoj = ProblemVerification(
+        command="true", problem="https://onlinejudge.u-aizu.ac.jp/problems/ITP1_1_A"
     )
+    library_checker = ProblemVerification(
+        command="true", problem="https://judge.yosupo.jp/problem/aplusb"
+    )
+    files = {
+        "a": {"verification": aoj},
+        "b": {"verification": aoj},
+        "c": {"verification": library_checker},
+        "d": {"verification": aoj},
+        "e": {"verification": CommandVerification(command="false")},
+    }
+    source = pathlib.Path("c")
+    source.touch()
+    verification_time = dt.datetime(2026, 1, 1)
+    sync = mocker.patch.object(LibraryCheckerProblem, "sync_testdata")
+    mocker.patch.object(LibraryCheckerProblem, "testdata_hash", return_value="cases")
+    cached = mocker.patch.object(LibraryCheckerProblem, "cached_testdata_hash")
+    baseline = MockVerifier({"files": files}, verification_time=verification_time)
+    previous = VerifyCommandResult(
+        total_seconds=0,
+        files={
+            source: FileResult(
+                content_hash="source",
+                testdata_hash=baseline.file_testdata_hash(source),
+                verifications=[VerificationResult(status=SUCCESS, elapsed=0)],
+            )
+        },
+    )
+    mocker.patch("competitive_verifier.verify.verifier.run_download")
+    mocker.patch.object(ProblemVerification, "is_testdata_cached", return_value=True)
+    mocker.patch.object(ProblemVerification, "run", return_value=SUCCESS)
+    mocker.patch.object(CommandVerification, "run", return_value=FAILURE)
+    merged = VerifyCommandResult(total_seconds=0)
+    executed: list[str] = []
+    for index in range(3):
+        cached.return_value = "cases" if index == valid_cache_job else None
+        verifier = MockVerifier(
+            {"files": files},
+            verification_time=verification_time,
+            split_state=SplitState(size=3, index=index),
+            download=download,
+            prev_result=previous,
+            file_hashes={"c": "source"},
+            change_detection="hash",
+        )
+        cached.reset_mock()
+        result = verifier.verify()
+        if index != 1:
+            cached.assert_not_called()
+        executed.extend(p.name for p, f in result.files.items() if f.newest)
+        merged = merged.merge(result)
+
+    assert not merged.is_success()
+    assert merged.files[pathlib.Path("e")].verifications[0].status == FAILURE
+    assert sorted(executed) == (list("abde") if valid_cache_job == 1 else list("abcde"))
+    assert sync.call_count == int(download)
+
+
+@pytest.mark.parametrize("download", [True, False])
+@pytest.mark.parametrize("with_previous_result", [True, False])
+def test_split_malformed_problem_fails_only_its_file(
+    testtemp: pathlib.Path,
+    mocker: MockerFixture,
+    download: bool,
+    with_previous_result: bool,
+):
+    bad = pathlib.Path("a")
+    bad.touch()
+    command = {"verification": {"type": "command", "command": "true"}}
+    files = {
+        bad: {
+            "verification": {
+                "type": "problem",
+                "command": "unused",
+                "problem": "https://onlinejudge.u-aizu.ac.jp/services/room.html#contest/problems/AA",
+            },
+        },
+        "b": command,
+        "c": command,
+        "d": command,
+    }
+    previous = VerifyCommandResult(
+        total_seconds=0,
+        files={
+            bad: FileResult(
+                content_hash="source",
+                verifications=[VerificationResult(status=SUCCESS, elapsed=0)],
+            )
+        },
+    )
+    run = mocker.patch.object(CommandVerification, "run", return_value=SUCCESS)
+    for index in (1, 0):
+        verifier = MockVerifier(
+            {"files": files},
+            verification_time=dt.datetime(2026, 1, 1),
+            split_state=SplitState(size=2, index=index),
+            download=download,
+            prev_result=previous if with_previous_result else None,
+            file_hashes={"a": "source"},
+            change_detection="hash",
+        )
+        result = verifier.verify()
+        statuses = {
+            p.name: f.verifications[0].status
+            for p, f in result.files.items()
+            if f.newest
+        }
+        assert statuses == (
+            {"c": SUCCESS, "d": SUCCESS} if index else {"a": FAILURE, "b": SUCCESS}
+        )
+    assert run.call_count == 3
 
 
 @pytest.mark.parametrize("change_detection", ["timestamp", "hash"])
@@ -504,6 +628,7 @@ def test_verify_content_hash_during_execution(
         prev_result=None,
         split_state=None,
         use_git_timestamp=False,
+        download=False,
         change_detection=change_detection,
     )
     original_hash = verifier.file_content_hash(source)
@@ -521,7 +646,7 @@ def test_verify_content_hash_during_execution(
     run = mocker.patch.object(
         verifier, "run_verification", side_effect=run_verification
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     run.assert_called_once()
     assert result.is_success()
     file_result = result.files[source]
@@ -582,6 +707,7 @@ def test_verify_testdata_hash_during_execution(
         prev_result=None,
         split_state=None,
         use_git_timestamp=False,
+        download=download,
         change_detection=change_detection,
     )
     executed_hashes: list[str] = []
@@ -603,7 +729,7 @@ def test_verify_testdata_hash_during_execution(
     run = mocker.patch.object(
         verifier, "run_verification", side_effect=run_verification
     )
-    result = verifier.verify(download=download)
+    result = verifier.verify()
     assert result.is_success()
     run.assert_called_once()
     assert download_cases.call_count == int(download)
@@ -653,8 +779,9 @@ def test_verify_rechecks_local_cases_with_nul_bytes(
             prev_result=previous,
             split_state=None,
             use_git_timestamp=False,
+            download=False,
             change_detection=change_detection,
-        ).verify(download=False)
+        ).verify()
 
     run = mocker.patch.object(
         Verifier, "run_verification", return_value=(SUCCESS, None)
@@ -715,6 +842,7 @@ def test_verify_continues_after_local_case_read_error(
             prev_result=previous,
             split_state=None,
             use_git_timestamp=False,
+            download=False,
             change_detection="hash",
         )
 
@@ -728,9 +856,7 @@ def test_verify_continues_after_local_case_read_error(
     run = mocker.patch.object(
         Verifier, "run_verification", side_effect=run_verification
     )
-    previous = (
-        create_verifier().verify(download=False) if with_previous_result else None
-    )
+    previous = create_verifier().verify() if with_previous_result else None
     if previous is not None:
         assert previous.is_success()
         assert previous.files[source].testdata_hash is not None
@@ -746,7 +872,7 @@ def test_verify_continues_after_local_case_read_error(
     mocker.patch.object(
         pathlib.Path, "read_bytes", autospec=True, side_effect=read_bytes
     )
-    result = create_verifier(previous).verify(download=False)
+    result = create_verifier(previous).verify()
 
     assert not result.is_success()
     assert result.files[source].newest
@@ -801,6 +927,7 @@ def test_verify_reuses_only_matching_configuration(
             prev_result=prev_result,
             split_state=None,
             use_git_timestamp=False,
+            download=False,
             change_detection="hash",
         )
 
@@ -809,7 +936,7 @@ def test_verify_reuses_only_matching_configuration(
     initial_run = mocker.patch.object(
         verifier, "run_verification", return_value=(SUCCESS, None)
     )
-    previous = verifier.verify(download=False)
+    previous = verifier.verify()
     initial_run.assert_called_once()
     assert previous.is_success()
 
@@ -828,7 +955,7 @@ def test_verify_reuses_only_matching_configuration(
     subsequent_run = mocker.patch.object(
         verifier, "run_verification", return_value=(SUCCESS, None)
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.is_success()
     assert result.files[source].newest is (change != "unchanged")
     assert subsequent_run.call_count == (
@@ -898,7 +1025,9 @@ def test_verify_regenerates_stale_library_checker_cases_after_no_download(
         }
     )
 
-    def create_verifier(previous: VerifyCommandResult | None = None) -> Verifier:
+    def create_verifier(
+        previous: VerifyCommandResult | None = None, *, download: bool = True
+    ) -> Verifier:
         return Verifier(
             verifications,
             timeout=10,
@@ -907,6 +1036,7 @@ def test_verify_regenerates_stale_library_checker_cases_after_no_download(
             prev_result=previous,
             split_state=None,
             use_git_timestamp=False,
+            download=download,
             change_detection=change_detection,
         )
 
@@ -925,7 +1055,7 @@ def test_verify_regenerates_stale_library_checker_cases_after_no_download(
     run = mocker.patch.object(
         Verifier, "run_verification", return_value=(SUCCESS, None)
     )
-    previous = create_verifier().verify(download=False)
+    previous = create_verifier(download=False).verify()
     assert previous.is_success()
     assert previous.files[source].testdata_hash is None
     assert output.read_bytes() == b"stale output\n"
@@ -961,7 +1091,7 @@ def test_verify_regenerates_stale_library_checker_cases_after_no_download(
             "checker_binary": problem.checker,
         }[cache_change]
         changed_path.write_bytes(b"changed judging source or binary")
-    reverified = create_verifier(reused).verify(download=download)
+    reverified = create_verifier(reused, download=download).verify()
     assert reverified.files[source].newest
     if download:
         assert reverified.is_success()
@@ -1195,7 +1325,7 @@ def test_verify_timeout(
         "competitive_verifier.verify.verifier.run_download", return_value=True
     )
 
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result == VerifyCommandResult.model_validate(expected)
     download.assert_not_called()
 
@@ -1229,8 +1359,9 @@ def test_verify_download_error(
             }
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
+        download=True,
     )
-    result = verifier.verify(download=True)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 4.0,
         "files": {
@@ -1283,7 +1414,7 @@ def test_verify_not_downloaded(
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 4.0,
         "files": {
@@ -1337,7 +1468,7 @@ def test_verify_rejects_incomplete_testdata_cache(
         verifier, "run_verification", return_value=(ResultStatus.SUCCESS, None)
     )
 
-    result = verifier.verify(download=False)
+    result = verifier.verify()
 
     assert [
         v.status for v in result.files[pathlib.Path("test/foo.py")].verifications
@@ -1390,7 +1521,7 @@ def test_verify_compile_error(
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 6.0,
         "files": {
@@ -1475,7 +1606,7 @@ def test_verify_error(
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 5.0,
         "files": {
@@ -1541,7 +1672,7 @@ def test_verify_failure(
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 4.0,
         "files": {
@@ -1609,7 +1740,7 @@ def test_failure_result():
         },
         verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
     )
-    result = verifier.verify(download=False)
+    result = verifier.verify()
     assert result.model_dump(exclude_none=True) == {
         "total_seconds": 3.0,
         "files": {
@@ -1704,8 +1835,9 @@ def test_verify_syncs_testdata_before_skip_selection(
         ),
         file_hashes={"test/foo.py": "hash-foo"},
         change_detection=change_detection,
+        download=download,
     )
-    result = verifier.verify(download=download)
+    result = verifier.verify()
 
     assert result.files[pathlib.Path("test/foo.py")].verifications[0].status == SUCCESS
     assert update.call_count == (1 if download else 0)

@@ -47,6 +47,11 @@ class BaseVerification(BaseModel, ABC):
         """The verification is lightweight."""
         return False
 
+    @property
+    def require_http_request(self) -> bool:
+        """Whether this check may fetch test cases over HTTP."""
+        return False
+
     def is_testdata_cached(self) -> bool:
         """Whether the test data is present locally (best effort).
 
@@ -179,6 +184,15 @@ class BaseProblemVerification(BaseVerification, ABC):
 
     @abstractmethod
     def _problem(self) -> TestCaseProvider | None: ...
+
+    @property
+    def require_http_request(self) -> bool:
+        try:
+            problem = self._problem()
+        except ValueError:
+            # Let the assigned job report malformed URLs during preparation.
+            return False
+        return problem is not None and problem.require_http_request
 
     def is_testdata_cached(self) -> bool:
         problem = self._problem()

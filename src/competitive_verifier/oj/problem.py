@@ -682,6 +682,10 @@ class YukicoderProblem(_BaseProblem):
         resp.raise_for_status()
         return "login-btn" not in str(resp.content)
 
+    @property
+    def require_http_request(self) -> bool:
+        return True
+
 
 class AOJProblem(_BaseProblem):
     def __init__(self, *, problem_id: str):
@@ -765,6 +769,10 @@ class AOJProblem(_BaseProblem):
 
         return None
 
+    @property
+    def require_http_request(self) -> bool:
+        return True
+
 
 class AOJArenaProblem(_BaseProblem):
     def __init__(self, *, arena_id: str, alphabet: str):
@@ -812,6 +820,10 @@ class AOJArenaProblem(_BaseProblem):
                 case _:
                     return None
         return None
+
+    @property
+    def require_http_request(self) -> bool:
+        return True
 
 
 @dataclass

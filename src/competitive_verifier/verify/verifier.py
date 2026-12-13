@@ -65,6 +65,7 @@ class InputContainer(ABC):
     prev_result: VerifyCommandResult | None
     change_detection: ChangeDetection
     split_state: SplitState | None
+    download: bool
     default_tle: float | None
     default_mle: float | None
 
@@ -75,6 +76,7 @@ class InputContainer(ABC):
         verification_time: dt.datetime,
         prev_result: VerifyCommandResult | None,
         split_state: SplitState | None,
+        download: bool = True,
         change_detection: ChangeDetection = "timestamp",
         default_tle: float | None = None,
         default_mle: float | None = None,
@@ -84,6 +86,7 @@ class InputContainer(ABC):
         self.prev_result = prev_result
         self.change_detection = change_detection
         self.split_state = split_state
+        self.download = download
         self.default_tle = default_tle
         self.default_mle = default_mle
 
@@ -142,15 +145,20 @@ class InputContainer(ABC):
     ) -> bool:
         if not path.exists():
             return False
+        try:
+            testdata_hash = self.file_testdata_hash(path)
+        except ValueError:
+            # A malformed URL must fail verification even with a previous result.
+            return True
         if self.change_detection == "timestamp":
             reason = file_result.get_verification_reason(
                 base_time=min(self.verification_time, self.get_file_timestamp(path)),
-                testdata_hash=self.file_testdata_hash(path),
+                testdata_hash=testdata_hash,
             )
         elif self.change_detection == "hash":
             reason = file_result.get_verification_reason(
                 content_hash=self.file_content_hash(path),
-                testdata_hash=self.file_testdata_hash(path),
+                testdata_hash=testdata_hash,
             )
         else:
             raise AssertionError(f"Unknown change_detection: {self.change_detection}")
@@ -182,41 +190,51 @@ class InputContainer(ABC):
         }
 
     @cached_property
-    def remaining_verification_files(self) -> dict[pathlib.Path, VerificationFile]:
-        """List of verification files that have not yet been verified."""
-        verification_files = {
+    def _verification_candidates(self) -> dict[pathlib.Path, VerificationFile]:
+        return {
             p: f
             for p, f in self.verification_files.items()
             if p not in self.skippable_verification_files
         }
 
+    def _without_reusable_results(
+        self, files: dict[pathlib.Path, VerificationFile]
+    ) -> dict[pathlib.Path, VerificationFile]:
         if self.prev_result is None:
-            return verification_files
+            return files
 
-        not_updated_files = {
-            k
-            for k, v in self.verifications.filtered_files(self.prev_result.files)
-            if not self.file_need_verification(k, v)
-        }
+        previous = self.prev_result.files
         return {
-            p: f for p, f in verification_files.items() if p not in not_updated_files
+            p: f
+            for p, f in files.items()
+            if p not in previous or self.file_need_verification(p, previous[p])
         }
 
     @cached_property
+    def remaining_verification_files(self) -> dict[pathlib.Path, VerificationFile]:
+        """Files that would need verification here without splitting the work."""
+        return self._without_reusable_results(self._verification_candidates)
+
+    @cached_property
+    def _assigned_verification_files(self) -> dict[pathlib.Path, VerificationFile]:
+        """Assign files before checking caches, which can differ between jobs."""
+        if self.split_state is None or self.split_state.size <= 1:
+            return self._verification_candidates
+
+        # Keep requests to AOJ and yukicoder in one job to limit server load.
+        head: list[tuple[pathlib.Path, VerificationFile]] = []
+        remaining: list[tuple[pathlib.Path, VerificationFile]] = []
+        for path, file in sorted(self._verification_candidates.items()):
+            if self.download and file.is_http_request_verification():
+                head.append((path, file))
+            else:
+                remaining.append((path, file))
+        return dict(self.split_state.split(remaining, head=head))
+
+    @cached_property
     def current_verification_files(self) -> dict[pathlib.Path, VerificationFile]:
-        """List of verification files that self should verify.
-
-        if ``split_state`` is None the property is ``remaining_verification_files``;
-
-        else ``split_state.split(remaining_verification_files)``.
-        """
-        if self.split_state is None:
-            return self.remaining_verification_files
-
-        lst = [(p, f) for p, f in self.remaining_verification_files.items()]
-        lst.sort(key=lambda tup: tup[0])
-
-        return dict(self.split_state.split(lst))
+        """Files assigned to this job that still need verification."""
+        return self._without_reusable_results(self._assigned_verification_files)
 
 
 class BaseVerifier(InputContainer):
@@ -234,6 +252,7 @@ class BaseVerifier(InputContainer):
         default_mle: float | None,
         prev_result: VerifyCommandResult | None,
         split_state: SplitState | None,
+        download: bool = True,
         verification_time: dt.datetime | None = None,
         change_detection: ChangeDetection = "timestamp",
     ) -> None:
@@ -242,6 +261,7 @@ class BaseVerifier(InputContainer):
             verification_time=verification_time or _now(),
             prev_result=prev_result,
             split_state=split_state,
+            download=download,
             change_detection=change_detection,
             default_tle=default_tle,
             default_mle=default_mle,
@@ -265,38 +285,58 @@ class BaseVerifier(InputContainer):
             return True
         return self.split_state.index == 0
 
-    def _enumerate_verifications(
+    def _verify_file(
         self,
         p: pathlib.Path,
         f: VerificationFile,
         *,
-        download: bool,
         deadline: float,
-    ) -> tuple[list[VerificationResult], str | None]:
-        """Run the checks and return their results and test data hash at execution."""
+    ) -> FileResult:
+        """Run the checks and record hashes only for inputs that stayed unchanged."""
         logger.debug("%r", f)
-        verifications = list[VerificationResult]()
+        file_hash = self.file_content_hash(p)
+        testdata_hash = None
         try:
             _check_deadline(time.perf_counter(), deadline)
-            self._prepare_testdata(p, f, download=download)
+            self._prepare_testdata(p, f)
+            testdata_hash = self.file_testdata_hash(p, cached=True)
         except VerificationTimeoutError:
-            verifications.append(
+            verifications = [
                 self.create_command_result(ResultStatus.SKIPPED, time.perf_counter())
-            )
+            ]
             logger.warning("Skip[Timeout]: %s", p)
-            return verifications, None
         except BaseException:
-            verifications.append(
+            verifications = [
                 self.create_command_result(ResultStatus.FAILURE, time.perf_counter())
-            )
+            ]
             logger.exception(
                 "Failed to download: %s",
                 f.verification,
                 extra={"github": log.GitHubMessageParams()},
             )
-            return verifications, None
+        else:
+            verifications = self._enumerate_verifications(p, f, deadline=deadline)
+            if testdata_hash != self.file_testdata_hash(p, cached=True):
+                testdata_hash = None
+                # Also force re-verification when the cases are now unavailable.
+                file_hash = None
 
-        testdata_hash = self.file_testdata_hash(p, cached=True)
+        if file_hash != self.file_content_hash(p):
+            file_hash = None
+        return FileResult(
+            verifications=verifications,
+            content_hash=file_hash,
+            testdata_hash=testdata_hash,
+        )
+
+    def _enumerate_verifications(
+        self,
+        p: pathlib.Path,
+        f: VerificationFile,
+        *,
+        deadline: float,
+    ) -> list[VerificationResult]:
+        verifications = list[VerificationResult]()
         for ve in f.verification_list:
             logger.debug("command=%r", ve)
             prev_time = time.perf_counter()
@@ -338,14 +378,12 @@ class BaseVerifier(InputContainer):
                         name=ve.name,
                     )
                 )
-        return verifications, testdata_hash
+        return verifications
 
-    def _prepare_testdata(
-        self, path: pathlib.Path, file: VerificationFile, *, download: bool
-    ) -> None:
+    def _prepare_testdata(self, path: pathlib.Path, file: VerificationFile) -> None:
         if error := self._testdata_sync_errors.get(path):
             raise error
-        if download:
+        if self.download:
             run_download(file, check=True, group_log=False)
             return
         for verification in file.verification_list:
@@ -355,11 +393,11 @@ class BaseVerifier(InputContainer):
                     " Run `competitive-verifier download`."
                 )
 
-    def verify(self, *, download: bool = True) -> VerifyCommandResult:
+    def verify(self) -> VerifyCommandResult:
         start_time = time.perf_counter()
         deadline = start_time + self.timeout
 
-        if download:
+        if self.download:
             self.sync_testdata()
 
         with log.group("current_verification_files"):
@@ -382,25 +420,7 @@ class BaseVerifier(InputContainer):
 
         for p, f in current_verification_files.items():
             with log.group(f"Verify: {p.as_posix()}"):
-                file_hash = self.file_content_hash(p)
-                verifications, testdata_hash = self._enumerate_verifications(
-                    p,
-                    f,
-                    download=download,
-                    deadline=deadline,
-                )
-                # Don't cache a result for sources that changed during verification.
-                if file_hash != self.file_content_hash(p):
-                    file_hash = None
-                if testdata_hash != self.file_testdata_hash(p, cached=True):
-                    testdata_hash = None
-                    # Also force re-verification when the cases are now unavailable.
-                    file_hash = None
-                file_results[p] = FileResult(
-                    verifications=verifications,
-                    content_hash=file_hash,
-                    testdata_hash=testdata_hash,
-                )
+                file_results[p] = self._verify_file(p, f, deadline=deadline)
 
         sippable_file_results = self.skippable_results()
         self._result = VerifyCommandResult(
@@ -434,7 +454,7 @@ class BaseVerifier(InputContainer):
     def sync_testdata(self) -> None:
         """Sync test data sources, deferring per-file failures to verification."""
         self._testdata_sync_errors.clear()
-        for p, f in self.verification_files.items():
+        for p, f in self._assigned_verification_files.items():
             self._sync_file_testdata(p, f)
 
     def _sync_file_testdata(self, path: pathlib.Path, file: VerificationFile) -> None:
@@ -509,6 +529,7 @@ class Verifier(BaseVerifier):
         default_mle: float | None,
         prev_result: VerifyCommandResult | None,
         split_state: SplitState | None,
+        download: bool = True,
         verification_time: dt.datetime | None = None,
         change_detection: ChangeDetection = "timestamp",
         use_git_timestamp: bool,
@@ -519,6 +540,7 @@ class Verifier(BaseVerifier):
             prev_result=prev_result,
             split_state=split_state,
             change_detection=change_detection,
+            download=download,
             timeout=timeout,
             default_tle=default_tle,
             default_mle=default_mle,
