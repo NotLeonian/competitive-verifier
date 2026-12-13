@@ -31,9 +31,13 @@ The examples below assume that the `setup` step has installed this fork, as in t
 - Set `destination` to the path where `verify` should write the results in JSON format.
 - Pass the previous results to `prev-result` to reuse successful checks. The verifier runs tests that have no recorded result or did not succeed. You can commit the results to your repository or save and restore them with `actions/cache`, as the template does.
 - By default, `verify` checks the timestamps of the file and its dependencies to decide whether to rerun tests. Set `hash` to `true` to compare a hash of their contents and the verification settings. Both modes also compare test data hashes against the previous result and cached test data when those hashes are available.
-- Set `split-size` to the number of jobs sharing the work. Each job gets roughly the same number of files.
+- Set `split-size` to the number of jobs sharing the work.
 - Give each job a `split-index` from `0` to `split-size - 1`. The example uses `matrix.index` for this.
 - Set `timeout` to the time limit for `verify` in seconds.
+
+To avoid concurrent downloads from Aizu Online Judge (including AOJ Arena) and yukicoder, the job with `split-index` set to `0` runs every file that tests a problem from either service. The verifier distributes the remaining files to balance the number of files per job.
+
+When you run `verify --no-download` on the command line, the verifier distributes files for these services the same way as other files. Download the test cases each job needs in advance.
 
 To download test cases from yukicoder, store the token value alone in the `YUKICODER_TOKEN` secret and pass it as an environment variable as shown above.
 

@@ -99,6 +99,22 @@ def test_problem_repr(url: str, expected: str):
     assert repr(problem_from_url(url)) == expected
 
 
+@pytest.mark.allow_mkdir
+def test_library_checker_url_uses_current_cache(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    for name in ("first", "second"):
+        config_dir = tmp_path / name
+        monkeypatch.setenv(COMPETITIVE_VERIFY_CONFIG_PATH, str(config_dir))
+        source = config_dir / "cache/library-checker-problems/sample/aplusb"
+        source.mkdir(parents=True)
+        (source / "info.toml").touch()
+
+        problem = problem_from_url("https://judge.yosupo.jp/problem/aplusb")
+        assert isinstance(problem, LibraryCheckerProblem)
+        assert problem.source_directory == source
+
+
 def test_yukicoder_token_rejects_ansi_escape(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("YUKICODER_TOKEN", "dummy-token\x1b[C")
 

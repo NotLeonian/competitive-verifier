@@ -63,6 +63,11 @@ class TestCaseProvider(ABC):
         """
         return self.testdata_hash()
 
+    @property
+    def require_http_request(self) -> bool:
+        """Whether this provider may fetch test cases over HTTP."""
+        return False
+
 
 class Problem(TestCaseProvider):
     def __repr__(self) -> str:
