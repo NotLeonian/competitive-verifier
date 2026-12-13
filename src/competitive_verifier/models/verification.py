@@ -187,7 +187,11 @@ class BaseProblemVerification(BaseVerification, ABC):
 
     @property
     def require_http_request(self) -> bool:
-        problem = self._problem()
+        try:
+            problem = self._problem()
+        except ValueError:
+            # Let the assigned job report malformed URLs during preparation.
+            return False
         return problem is not None and problem.require_http_request
 
     def is_testdata_cached(self) -> bool:

@@ -12,6 +12,7 @@ from pytest_mock import MockerFixture, MockType
 from competitive_verifier.config import COMPETITIVE_VERIFY_CONFIG_PATH
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
+    CommandVerification,
     ConstVerification,
     FileResult,
     LocalProblemVerification,
@@ -467,6 +468,129 @@ def test_verify(
 ):
     mocker.patch.object(pathlib.Path, "exists", return_value=True)
     assert verifier.verify() == VerifyCommandResult.model_validate(expected)
+
+
+@pytest.mark.parametrize("download", [True, False])
+@pytest.mark.parametrize("valid_cache_job", [1, 2])
+def test_split_ownership_precedes_local_cache_checks(
+    testtemp: pathlib.Path,
+    mocker: MockerFixture,
+    download: bool,
+    valid_cache_job: int,
+):
+    aoj = ProblemVerification(
+        command="true", problem="https://onlinejudge.u-aizu.ac.jp/problems/ITP1_1_A"
+    )
+    library_checker = ProblemVerification(
+        command="true", problem="https://judge.yosupo.jp/problem/aplusb"
+    )
+    files = {
+        "a": {"verification": aoj},
+        "b": {"verification": aoj},
+        "c": {"verification": library_checker},
+        "d": {"verification": aoj},
+        "e": {"verification": CommandVerification(command="false")},
+    }
+    source = pathlib.Path("c")
+    source.touch()
+    verification_time = dt.datetime(2026, 1, 1)
+    sync = mocker.patch.object(LibraryCheckerProblem, "sync_testdata")
+    mocker.patch.object(LibraryCheckerProblem, "testdata_hash", return_value="cases")
+    cached = mocker.patch.object(LibraryCheckerProblem, "cached_testdata_hash")
+    baseline = MockVerifier({"files": files}, verification_time=verification_time)
+    previous = VerifyCommandResult(
+        total_seconds=0,
+        files={
+            source: FileResult(
+                content_hash="source",
+                testdata_hash=baseline.file_testdata_hash(source),
+                verifications=[VerificationResult(status=SUCCESS, elapsed=0)],
+            )
+        },
+    )
+    mocker.patch("competitive_verifier.verify.verifier.run_download")
+    mocker.patch.object(ProblemVerification, "is_testdata_cached", return_value=True)
+    mocker.patch.object(ProblemVerification, "run", return_value=SUCCESS)
+    mocker.patch.object(CommandVerification, "run", return_value=FAILURE)
+    merged = VerifyCommandResult(total_seconds=0)
+    executed: list[str] = []
+    for index in range(3):
+        cached.return_value = "cases" if index == valid_cache_job else None
+        verifier = MockVerifier(
+            {"files": files},
+            verification_time=verification_time,
+            split_state=SplitState(size=3, index=index),
+            download=download,
+            prev_result=previous,
+            file_hashes={"c": "source"},
+            change_detection="hash",
+        )
+        cached.reset_mock()
+        result = verifier.verify()
+        if index != 1:
+            cached.assert_not_called()
+        executed.extend(p.name for p, f in result.files.items() if f.newest)
+        merged = merged.merge(result)
+
+    assert not merged.is_success()
+    assert merged.files[pathlib.Path("e")].verifications[0].status == FAILURE
+    assert sorted(executed) == (list("abde") if valid_cache_job == 1 else list("abcde"))
+    assert sync.call_count == int(download)
+
+
+@pytest.mark.parametrize("download", [True, False])
+@pytest.mark.parametrize("with_previous_result", [True, False])
+def test_split_malformed_problem_fails_only_its_file(
+    testtemp: pathlib.Path,
+    mocker: MockerFixture,
+    download: bool,
+    with_previous_result: bool,
+):
+    bad = pathlib.Path("a")
+    bad.touch()
+    command = {"verification": {"type": "command", "command": "true"}}
+    files = {
+        bad: {
+            "verification": {
+                "type": "problem",
+                "command": "unused",
+                "problem": "https://onlinejudge.u-aizu.ac.jp/services/room.html#contest/problems/AA",
+            },
+        },
+        "b": command,
+        "c": command,
+        "d": command,
+    }
+    previous = VerifyCommandResult(
+        total_seconds=0,
+        files={
+            bad: FileResult(
+                content_hash="source",
+                verifications=[VerificationResult(status=SUCCESS, elapsed=0)],
+            )
+        },
+    )
+    run = mocker.patch.object(CommandVerification, "run", return_value=SUCCESS)
+    for index in (1, 0):
+        verifier = MockVerifier(
+            {"files": files},
+            verification_time=dt.datetime(2026, 1, 1),
+            split_state=SplitState(size=2, index=index),
+            download=download,
+            prev_result=previous if with_previous_result else None,
+            file_hashes={"a": "source"},
+            change_detection="hash",
+        )
+        result = verifier.verify()
+        statuses = {
+            p.name: f.verifications[0].status
+            for p, f in result.files.items()
+            if f.newest
+        }
+        assert statuses == (
+            {"c": SUCCESS, "d": SUCCESS} if index else {"a": FAILURE, "b": SUCCESS}
+        )
+    assert run.call_count == 3
 
 
 @pytest.mark.parametrize("change_detection", ["timestamp", "hash"])

@@ -125,7 +125,7 @@ def test_sync_failure_writes_results_and_preserves_unaffected_files(
     selected = (
         {affected[0], fresh, affected[1]}
         if split_index is None
-        else ({affected[0]} if split_index == 0 else {fresh, affected[1]})
+        else ({affected[0], fresh} if split_index == 0 else {affected[1]})
     )
     assert result.files.keys() == previous.files.keys() | selected
     for path in affected:
