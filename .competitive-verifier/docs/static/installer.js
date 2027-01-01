@@ -398,8 +398,11 @@ ${setupVerifier}
   docs-and-check:
     runs-on: ubuntu-latest
     needs: [verify]
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-\${{ github.run_attempt }}
     outputs:
       upload-pages: \${{steps.upload-pages.outcome == 'success'}}
+      pages-artifact-name: \${{ env.PAGES_ARTIFACT_NAME }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -470,6 +473,7 @@ ${setupVerifier}
         id: upload-pages
         uses: actions/upload-pages-artifact@v3
         with:
+          name: \${{ env.PAGES_ARTIFACT_NAME }}
           path: _site
 
       - name: Check
@@ -487,6 +491,8 @@ ${setupVerifier}
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: \${{ needs.docs-and-check.outputs.pages-artifact-name }}
 `
 
       return actionYaml.trim()
