@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Generator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from ctypes import wintypes
 from typing import BinaryIO, TextIO
@@ -104,7 +105,11 @@ def popen(
     stdin: BinaryIO | int | None,
     stdout: int | None,
     stderr: TextIO | int | None,
-) -> Generator[subprocess.Popen[bytes], None, None]:
+) -> Generator[
+    tuple[subprocess.Popen[bytes], Future[bytes] | None, Future[bytes] | None],
+    None,
+    None,
+]:
     """Start a command in its own Job Object and terminate the job on exit."""
     with (
         _handle(_kernel32.CreateJobObjectW(None, None)) as job,
@@ -118,9 +123,11 @@ def popen(
             stderr=stderr,
             creationflags=CREATE_SUSPENDED,
         ) as proc,
+        # Terminate all pipe owners in finally, then join the readers before
+        # Popen closes their streams.
+        ThreadPoolExecutor(max_workers=2) as readers,
     ):
         assigned = False
-        timeout_error = None
         try:
             with _handle(
                 _kernel32.OpenProcess(
@@ -130,11 +137,16 @@ def popen(
                 if not _kernel32.AssignProcessToJobObject(job, handle):
                     raise ctypes.WinError(ctypes.get_last_error())
                 assigned = True
+            if proc.stdin is not None:
+                proc.stdin.close()
+            output = (
+                readers.submit(proc.stdout.read) if proc.stdout is not None else None
+            )
+            errors = (
+                readers.submit(proc.stderr.read) if proc.stderr is not None else None
+            )
             _resume_primary_thread(proc.pid)
-            yield proc
-        except subprocess.TimeoutExpired as exc:
-            timeout_error = exc
-            raise
+            yield proc, output, errors
         finally:
             if not assigned:
                 proc.kill()
@@ -142,18 +154,20 @@ def popen(
                 error = ctypes.WinError(ctypes.get_last_error())
                 proc.kill()
                 raise error
-            elif timeout_error is not None:
-                # Windows collects partial output from reader threads. Stop every
-                # owner of the pipes before waiting for those threads to finish.
-                timeout_error.output, timeout_error.stderr = proc.communicate()
 
 
-def _check_startup_budget(
-    command: list[str] | str, *, started: float, end: float
-) -> None:
-    # communicate(timeout=0) can succeed if the child already exited.
-    if started >= end:
-        raise subprocess.TimeoutExpired(command, 0)
+def _wait(proc: subprocess.Popen[bytes], end: float) -> int | None:
+    # Only the leader's wait decides the verdict. A descendant may still hold
+    # a pipe open when the leader has already exited.
+    while True:
+        remaining = remaining_seconds(end)
+        wait = None if remaining is None else min(remaining, (2**31 - 1) // 1000)
+        try:
+            return proc.wait(timeout=wait)
+        except subprocess.TimeoutExpired:
+            # Retry only when the OS limit shortened the wait.
+            if wait == remaining:
+                return None
 
 
 def run(
@@ -169,7 +183,6 @@ def run(
     begin: float,
 ) -> ProcessResult:
     limit = math.inf
-    leader_status = None
     started = None
     try:
         with popen(
@@ -179,48 +192,23 @@ def run(
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
-        ) as proc:
+        ) as (proc, output, errors):
             started = time.perf_counter()
             # Start the command timer only if startup left time to run it.
             if started < deadline and timeout is not None:
                 limit = started + timeout
             end = min(deadline, limit)
-            _check_startup_budget(command, started=started, end=end)
-            # On Windows communicate reuses its reader threads between waits.
-            # Poll the leader even when a descendant keeps the pipes open.
-            max_wait = 0.1 if proc.stdout or proc.stderr else (2**31 - 1) // 1000
-            while True:
-                remaining = remaining_seconds(end)
-                wait = max_wait if remaining is None else min(remaining, max_wait)
-                try:
-                    output, errors = proc.communicate(timeout=wait)
-                    break
-                except subprocess.TimeoutExpired:
-                    # With no pipes left to drain, a full wait already confirmed
-                    # the process timed out. Polling again could see a late exit.
-                    if wait == remaining and all(
-                        pipe is None or pipe.closed
-                        for pipe in (proc.stdout, proc.stderr)
-                    ):
-                        raise
-                    leader_status = proc.poll()
-                    if leader_status is not None or remaining_seconds(end) == 0:
-                        # Let the context manager stop descendants and drain
-                        # remaining output, preserving the status from before cleanup.
-                        raise
+            status = _wait(proc, end) if started < end else None
             finished = time.perf_counter()
     except OSError:
         failed = time.perf_counter()
         if started is not None or failed < deadline:
             raise
         return ProcessResult(None, failed - begin, deadline_expired=True)
-    except subprocess.TimeoutExpired as error:
-        return ProcessResult(
-            leader_status,
-            time.perf_counter() - begin,
-            error.output,
-            error.stderr,
-            deadline_expired=leader_status is None and deadline < limit,
-        )
-    # A timed wait may observe a completed process on a late poll.
-    return ProcessResult(proc.returncode, finished - begin, output, errors)
+    return ProcessResult(
+        status,
+        finished - begin,
+        output.result() if output is not None else None,
+        errors.result() if errors is not None else None,
+        deadline_expired=status is None and deadline < limit,
+    )

@@ -100,9 +100,6 @@ def wait_for_exit(
     child_exit: socket.socket,
     deadline: float,
 ) -> int | None:
-    # Startup may already have exhausted the verification budget.
-    if time.perf_counter() >= deadline:
-        return None
     with selectors.DefaultSelector() as selector:
         selector.register(control, selectors.EVENT_READ)
         selector.register(child_exit, selectors.EVENT_READ)
@@ -169,11 +166,19 @@ def _run(
                 return None, failed - started, True
             with proc:
                 try:
-                    limit = command_time_limit(time.perf_counter(), timeout, deadline)
+                    launched = time.perf_counter()
+                    limit = command_time_limit(launched, timeout, deadline)
+                    end = min(deadline, limit)
                     # Preserve the command's inherited signal mask, but always
                     # receive SIGCHLD in the supervisor itself.
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
-                    status = wait_for_exit(proc, control, rx, min(deadline, limit))
+                    # If the command started with time left, a late first poll
+                    # can still observe a completed command.
+                    status = (
+                        wait_for_exit(proc, control, rx, end)
+                        if launched < end
+                        else None
+                    )
                     elapsed = time.perf_counter() - started
                 finally:
                     proc.kill()

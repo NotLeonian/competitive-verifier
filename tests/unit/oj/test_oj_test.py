@@ -1123,6 +1123,61 @@ def test_deadline_while_reading_expected_output(
     compare.assert_not_called()
 
 
+@pytest.mark.parametrize("operation", ["open", "read", "decode"])
+@pytest.mark.parametrize("expired", [False, True], ids=["in-time", "expired"])
+def test_expected_output_failure(
+    mocker: MockerFixture, tmp_path: pathlib.Path, operation: str, expired: bool
+):
+    case = tmp_path / "case"
+    case.touch()
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("x", 0.0, None, 0)
+    )
+    error = (
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        if operation == "decode"
+        else OSError()
+    )
+
+    def fail(*args: object) -> None:
+        if expired:
+            clock.perf_counter.return_value = 1.0
+        raise error
+
+    output = mocker.MagicMock(spec=pathlib.Path)
+    if operation == "open":
+        output.open.side_effect = fail
+    else:
+        output.open.return_value.__enter__.return_value.read.side_effect = fail
+    cases = [SystemTestCaseFile("last", case, output)]
+
+    def run():
+        return oj.test(
+            problem=MockCasesProblem(cases),
+            command="solution",
+            env=None,
+            tle=None,
+            mle=None,
+            error=None,
+            deadline=1.0,
+        )
+
+    with pytest.raises(VerificationTimeoutError if expired else type(error)):
+        run()
+    if expired:
+        clock.perf_counter.return_value = 0.0
+        cases.insert(0, SystemTestCaseFile("first", case, case))
+        result = run()
+        assert result.status == ResultStatus.FAILURE
+        assert result.testcases is not None
+        assert [(case.name, case.status) for case in result.testcases] == [
+            ("first", JudgeStatus.WA)
+        ]
+
+
 def test_single_case_error(
     mocker: MockerFixture,
     mock_judge: Problem,
@@ -2142,18 +2197,20 @@ def test_special_judge_deadline_while_writing_output(
     measure.assert_not_called()
 
 
-def test_special_judge_deadline_during_checker_launch(
-    mocker: MockerFixture, tmp_path: pathlib.Path
+@pytest.mark.parametrize("error", [CaseExecutionError, VerificationTimeoutError])
+def test_special_judge_preserves_checker_launch_error(
+    mocker: MockerFixture, tmp_path: pathlib.Path, error: type[Exception]
 ):
     clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
     clock.perf_counter.return_value = 0.0
 
     def fail(*args: object, **kwargs: object) -> None:
+        # Logging the already classified error can consume the remaining budget.
         clock.perf_counter.return_value = 1.0
-        raise CaseExecutionError
+        raise error
 
     mocker.patch(f"{OJ_TEST_MODULE}.measure_command", side_effect=fail)
-    with pytest.raises(VerificationTimeoutError):
+    with pytest.raises(error):
         special_judge(
             "checker", "", input_path=tmp_path, expected_output_path=None, deadline=1
         )

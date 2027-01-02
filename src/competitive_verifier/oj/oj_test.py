@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Generator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from logging import getLogger
 from typing import BinaryIO, TextIO
@@ -334,10 +335,14 @@ def _read_expected_output(path: pathlib.Path, deadline: float) -> str:
 
     _check_deadline(deadline)
     chunks: list[str] = []
-    with path.open() as stream:
-        while chunk := stream.read(64 * 1024):
-            _check_deadline(deadline)
-            chunks.append(chunk)
+    try:
+        with path.open() as stream:
+            while chunk := stream.read(64 * 1024):
+                _check_deadline(deadline)
+                chunks.append(chunk)
+    except (OSError, UnicodeDecodeError):
+        _check_deadline(deadline)
+        raise
     return "".join(chunks)
 
 
@@ -435,8 +440,9 @@ def special_judge(
     deadline: float = float("inf"),
 ) -> bool:
     _check_deadline(deadline)
-    try:
-        with tempfile.TemporaryDirectory() as tempdir:
+    with ExitStack() as cleanup:
+        try:
+            tempdir = cleanup.enter_context(tempfile.TemporaryDirectory())
             actual_output_path = pathlib.Path(tempdir) / "actual.out"
             _write_actual_output(actual_output_path, output, deadline)
 
@@ -448,11 +454,13 @@ def special_judge(
             ]
 
             logger.debug("$ %s", command)
+        except (OSError, ValueError):
             _check_deadline(deadline)
-            info = measure_command(command, deadline=deadline)
-    except (OSError, ValueError, CaseExecutionError):
+            raise
+
+        # The runner classifies launch failures before logging and cleanup.
         _check_deadline(deadline)
-        raise
+        info = measure_command(command, deadline=deadline)
     logger.debug("judge's output: %s", Printer(info.answer or ""))
     return info.returncode == 0
 
