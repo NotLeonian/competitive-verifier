@@ -282,7 +282,9 @@ class OjResolver:
                 continue
 
             deps = set(git.ls_files(*language.list_dependencies(path, basedir=basedir)))
-            attr = language.list_attributes(path, basedir=basedir)
+            attr, environments = language.list_attributes_and_environments(
+                path, basedir=basedir
+            )
 
             additional_sources: list[AdditionalSource] = []
             if bundle:
@@ -308,7 +310,7 @@ class OjResolver:
                     self.env_to_verifications(
                         vs, attr=attr, path=path, basedir=pathlib.Path()
                     )
-                    for vs in language.list_environments(path, basedir=basedir)
+                    for vs in environments
                 )
             )
             files[path] = VerificationFile(

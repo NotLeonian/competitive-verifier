@@ -48,6 +48,14 @@ class Language(BaseModel):
         self, path: pathlib.Path, *, basedir: pathlib.Path
     ) -> Sequence[LanguageEnvironment]: ...
 
+    def list_attributes_and_environments(
+        self, path: pathlib.Path, *, basedir: pathlib.Path
+    ) -> tuple[dict[str, Any], Sequence[LanguageEnvironment]]:
+        return (
+            self.list_attributes(path, basedir=basedir),
+            self.list_environments(path, basedir=basedir),
+        )
+
 
 class OjVerifyLanguageConfig(BaseModel):
     model_config = ConfigDict(extra="allow")

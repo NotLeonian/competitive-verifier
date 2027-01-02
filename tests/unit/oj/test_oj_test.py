@@ -951,6 +951,49 @@ def test_single_case(
     assert caplog.records == expected_log
 
 
+@pytest.mark.parametrize("checker", [None, pathlib.Path("checker")])
+@pytest.mark.parametrize(
+    ("returncode", "memory", "expected"),
+    [
+        (1, 128, JudgeStatus.RE),
+        (0, 129, JudgeStatus.MLE),
+        (1, 129, JudgeStatus.MLE),
+    ],
+)
+def test_single_case_skips_judging_failed_solution(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    checker: pathlib.Path | None,
+    returncode: int,
+    memory: float,
+    expected: JudgeStatus,
+):
+    case = tmp_path / "case"
+    case.touch()
+    problem = mocker.Mock(spec=SystemTestCaseProvider, checker=checker)
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command",
+        return_value=OjExecInfo(
+            answer="", elapsed=1, memory=memory, returncode=returncode
+        ),
+    )
+    judge = mocker.patch(f"{OJ_TEST_MODULE}.special_judge")
+    compare = mocker.patch(f"{OJ_TEST_MODULE}.compare_answer")
+
+    result = single_case(
+        "case",
+        case,
+        case,
+        args=OjTestArguments(
+            command="solution", problem=problem, error=None, mle=128, tle=None
+        ),
+    )
+
+    assert result.status == expected
+    judge.assert_not_called()
+    compare.assert_not_called()
+
+
 def test_single_case_error(
     mocker: MockerFixture,
     mock_judge: Problem,
@@ -1823,7 +1866,7 @@ def test_special_judge(
         str(testtemp / "1/actual.out"),
         str(testtemp / "expected"),
     ]
-    mock_measure.assert_called_once_with(check_cmd, timeout=None)
+    mock_measure.assert_called_once_with(check_cmd, deadline=float("inf"))
     assert caplog.records[0] == LogComparer(
         f"$ {check_cmd!s}",
         10,

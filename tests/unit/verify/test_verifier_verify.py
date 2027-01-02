@@ -1347,7 +1347,7 @@ def test_verify_compile_timeout(mocker: MockerFixture):
 
     result = verifier.verify()
 
-    run.assert_called_once_with(text=True, timeout=verifier.timeout)
+    run.assert_called_once_with(text=True, deadline=1.0 + verifier.timeout)
     checks = result.files[pathlib.Path("check.cpp")].verifications
     assert [check.status for check in checks] == [ResultStatus.SKIPPED]
 

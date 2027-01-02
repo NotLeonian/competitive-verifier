@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from logging import getLogger
 from typing import BinaryIO, TextIO
 
+from competitive_verifier.exec import ProcessResult, decode_output
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
     JudgeStatus,
@@ -64,8 +65,8 @@ else:
         cwd: str | None,
         stdin: BinaryIO | int | None,
         stdout: int | None,
-        stderr: TextIO | None,
-    ) -> Generator[subprocess.Popen[str], None, None]:
+        stderr: TextIO | int | None,
+    ) -> Generator[subprocess.Popen[bytes], None, None]:
         with subprocess.Popen(
             command,
             shell=isinstance(command, str),
@@ -74,7 +75,6 @@ else:
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
-            encoding="utf-8",
             start_new_session=True,
         ) as proc:
             try:
@@ -86,24 +86,31 @@ else:
                     os.killpg(proc.pid, signal.SIGKILL)
 
 
-def _run_timed_command(
+def run_process(
     command: list[str] | str,
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
+    stdout: int | None,
+    stderr: TextIO | int | None,
     timeout: float | None,
-    cwd: str | None = None,
-    capture_stdout: bool = True,
-) -> tuple[str, int, float] | tuple[None, None, float]:
+    deadline: float,
+    cwd: str | None,
+) -> ProcessResult:
+    """Supervise the command until its own timeout or the verification deadline."""
+    if time.perf_counter() >= deadline:
+        return ProcessResult(None, 0.0, deadline_expired=True)
     if sys.platform == "linux":
         try:
             return _linux_run.run(
                 command,
                 env=env,
                 stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
                 timeout=timeout,
+                deadline=deadline,
                 cwd=cwd,
-                capture_stdout=capture_stdout,
             )
         except _linux_run.SubreaperUnavailableError as error:
             logger.warning(
@@ -112,19 +119,73 @@ def _run_timed_command(
                 error,
             )
     begin = time.perf_counter()
+    if begin >= deadline:
+        return ProcessResult(None, 0.0, deadline_expired=True)
+    limit = math.inf
     try:
         with _popen_command(
             command,
             env=env,
             cwd=cwd,
             stdin=stdin,
-            stdout=subprocess.PIPE if capture_stdout else None,
-            stderr=sys.stderr if capture_stdout else None,
+            stdout=stdout,
+            stderr=stderr,
         ) as proc:
-            stdout, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, None, time.perf_counter() - begin
-    return stdout or "", proc.returncode, time.perf_counter() - begin
+            started = time.perf_counter()
+            if started >= deadline:
+                return ProcessResult(None, started - begin, deadline_expired=True)
+            if timeout is not None:
+                limit = started + timeout
+            end = min(deadline, limit)
+            output, errors = proc.communicate(timeout=remaining_seconds(end))
+            finished = time.perf_counter()
+    except subprocess.TimeoutExpired as error:
+        return ProcessResult(
+            None,
+            time.perf_counter() - begin,
+            error.output,
+            error.stderr,
+            deadline_expired=deadline < limit,
+        )
+    return ProcessResult(
+        proc.returncode if finished < end else None,
+        finished - begin,
+        output,
+        errors,
+        deadline_expired=finished >= end and deadline < limit,
+    )
+
+
+def _run_timed_command(
+    command: list[str] | str,
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    timeout: float | None,
+    deadline: float = math.inf,
+    cwd: str | None = None,
+    capture_stdout: bool = True,
+) -> tuple[str, int, float] | tuple[None, None, float]:
+    result = run_process(
+        command,
+        env=env,
+        stdin=stdin,
+        stdout=subprocess.PIPE if capture_stdout else None,
+        stderr=sys.stderr if capture_stdout else None,
+        timeout=timeout,
+        deadline=deadline,
+        cwd=cwd,
+    )
+    if result.deadline_expired:
+        raise VerificationTimeoutError
+    if result.returncode is None:
+        # A partial UTF-8 character at the timeout must not cause a decoding error.
+        return None, None, result.elapsed
+    return (
+        decode_output(result.stdout, "utf-8") or "",
+        result.returncode,
+        result.elapsed,
+    )
 
 
 def run_command(
@@ -153,6 +214,7 @@ def measure_command(
     env: dict[str, str] | None = None,
     stdin: BinaryIO | int | None = None,
     timeout: float | None = None,
+    deadline: float = math.inf,
     gnu_time: bool = False,
 ) -> OjExecInfo:
     argv = shlex.split(command) if isinstance(command, str) else command
@@ -174,7 +236,10 @@ def measure_command(
                 env=env,
                 stdin=stdin,
                 timeout=timeout,
+                deadline=deadline,
             )
+        except VerificationTimeoutError:
+            raise
         except Exception as e:
             logger.exception(
                 "'%s' is not executable.",
@@ -368,10 +433,7 @@ def special_judge(
         ]
 
         logger.debug("$ %s", command)
-        timeout = remaining_seconds(deadline)
-        info = measure_command(command, timeout=timeout)
-    if timeout is not None and info.returncode is None:
-        raise VerificationTimeoutError
+        info = measure_command(command, deadline=deadline)
     logger.debug("judge's output: %s", Printer(info.answer or ""))
     return info.returncode == 0
 
@@ -404,47 +466,42 @@ def single_case(
     try:
         logger.info("%s: start", test_name)
 
-        # The deadline of the whole verification may come before TLE.
-        remaining = remaining_seconds(args.deadline)
-        until_deadline = remaining is not None and (
-            args.tle is None or remaining < args.tle
-        )
-
         # run the binary
         with test_input_path.open("rb") as input_file:
             info = measure_command(
                 args.command,
                 env=args.env,
                 stdin=input_file,
-                timeout=remaining if until_deadline else args.tle,
+                timeout=args.tle,
+                deadline=args.deadline,
                 gnu_time=True,
             )
 
         answer = info.answer or ""
-        if info.returncode is None:
-            if until_deadline:
-                raise VerificationTimeoutError
-            # A checker timeout must not turn a TLE into a skipped verification.
-            match_result = None
-        elif checker := args.problem.checker:
-            match_result = special_judge(
-                str(checker),
-                answer,
-                input_path=test_input_path,
-                expected_output_path=test_output_path,
-                deadline=args.deadline,
-            )
-        else:
-            match_result = compare_answer(
-                answer, test_output_path.read_text(), error=args.error
-            )
-
+        # A checker timeout must not mask a failure of the solution.
         status = determine_status(
             exitcode=info.returncode,
             memory=info.memory,
             mle=args.mle,
-            match_result=match_result,
+            match_result=None,
         )
+        if status == JudgeStatus.AC:
+            checker = args.problem.checker
+            match_result = (
+                special_judge(
+                    str(checker),
+                    answer,
+                    input_path=test_input_path,
+                    expected_output_path=test_output_path,
+                    deadline=args.deadline,
+                )
+                if checker
+                else compare_answer(
+                    answer, test_output_path.read_text(), error=args.error
+                )
+            )
+            if not match_result:
+                status = JudgeStatus.WA
 
         result = OjTestcaseResult(
             name=test_name,

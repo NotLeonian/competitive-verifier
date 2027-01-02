@@ -94,6 +94,40 @@ def test_timed_command_inherits_output(capfd: pytest.CaptureFixture[str]):
     assert err.strip() == "err"
 
 
+def test_timed_command_captures_both_streams():
+    command = ShellCommand(
+        command=[
+            sys.executable,
+            "-c",
+            r"import os; os.write(1, b'out\r\n'); os.write(2, b'err\r')",
+        ]
+    )
+    raw = command.exec_command(capture_output=True, timeout=10)
+    assert (raw.stdout, raw.stderr) == (b"out\r\n", b"err\r")
+    text = command.exec_command(capture_output=True, text=True, timeout=10)
+    assert (text.stdout, text.stderr) == ("out\n", "err\n")
+
+
+def test_timed_command_preserves_output_on_failure():
+    program = r"import os, sys; os.write(1, b'\xff'); os.write(2, b'err'); sys.exit(17)"
+    command = [sys.executable, "-c", program]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        exec_command(command, check=True, capture_output=True, timeout=10)
+    assert exc.value.returncode == 17
+    assert (exc.value.output, exc.value.stderr) == (b"\xff", b"err")
+
+
+def test_captured_timeout_preserves_partial_bytes():
+    program = (
+        r"import os, time; os.write(1, b'\xe3'); os.write(2, b'err'); time.sleep(30)"
+    )
+    command = ShellCommand(command=[sys.executable, "-c", program])
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        command.exec_command(text=True, capture_output=True, timeout=1)
+    assert exc.value.timeout == 1
+    assert (exc.value.output, exc.value.stderr) == (b"\xe3", b"err")
+
+
 def test_command_verification():
     verification = CommandVerification(command=SLEEP, compile=SLEEP)
     with pytest.raises(VerificationTimeoutError):
@@ -109,7 +143,8 @@ def test_command_verification_in_time():
     assert verification.run(deadline=deadline) == ResultStatus.SUCCESS
 
 
-def test_deadline_stops_shell_child(tmp_path: pathlib.Path):
+@pytest.mark.parametrize("capture_output", [False, True])
+def test_deadline_stops_shell_child(tmp_path: pathlib.Path, capture_output: bool):
     (tmp_path / "child.py").write_text(
         "import os, socket\n"
         "with socket.create_connection(('127.0.0.1', int(os.environ['PORT']))) as peer:\n"
@@ -125,11 +160,22 @@ def test_deadline_stops_shell_child(tmp_path: pathlib.Path):
             cwd=tmp_path,
             env={"PORT": str(server.getsockname()[1])},
         )
-        verification = CommandVerification(command=command)
-        result = pool.submit(verification.run, deadline=time.perf_counter() + 2)
+        result = (
+            pool.submit(command.exec_command, capture_output=True, timeout=2)
+            if capture_output
+            else pool.submit(
+                CommandVerification(command=command).run,
+                deadline=time.perf_counter() + 2,
+            )
+        )
         peer, _ = server.accept()
         with peer:
-            with pytest.raises(VerificationTimeoutError):
+            error = (
+                subprocess.TimeoutExpired
+                if capture_output
+                else VerificationTimeoutError
+            )
+            with pytest.raises(error):
                 result.result(timeout=5)
             # A surviving child would still be waiting for input.
             peer.settimeout(2)
@@ -158,6 +204,48 @@ def test_single_case_deadline(tle: float | None, case_file: pathlib.Path):
     )
     with pytest.raises(VerificationTimeoutError):
         single_case("case", case_file, case_file, args=args)
+
+
+@pytest.fixture
+def slow_startup(mocker: MockerFixture):
+    def delayed_enter(proc: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+        # Delay the supervisor request on Linux and the wait on other platforms.
+        time.sleep(0.2)
+        return proc
+
+    mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
+    mocker.patch.object(subprocess.Popen, "__enter__", delayed_enter)
+
+
+@pytest.mark.usefixtures("slow_startup")
+def test_deadline_becomes_earlier_than_tle_during_startup(case_file: pathlib.Path):
+    args = OjTestArguments(
+        command=SLEEP,
+        problem=Provider(),
+        tle=0.3,
+        mle=None,
+        error=None,
+        deadline=time.perf_counter() + 0.4,
+    )
+    with pytest.raises(VerificationTimeoutError):
+        single_case("case", case_file, case_file, args=args)
+
+
+@pytest.mark.usefixtures("slow_startup")
+def test_deadline_expires_during_startup(case_file: pathlib.Path):
+    verification = CommandVerification(command=PASS, compile=PASS)
+    with pytest.raises(VerificationTimeoutError):
+        verification.run_compile_command(deadline=soon())
+    with pytest.raises(VerificationTimeoutError):
+        verification.run(deadline=soon())
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            shlex.join(PASS),
+            "",
+            input_path=case_file,
+            expected_output_path=case_file,
+            deadline=soon(),
+        )
 
 
 def test_single_case_tle_before_deadline(

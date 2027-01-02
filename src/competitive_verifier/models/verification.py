@@ -41,9 +41,7 @@ def _exec_until(command: ShellCommandLike, *, deadline: float) -> bool:
     """
     shell_command = ShellCommand.parse_command_like(command)
     try:
-        result = shell_command.exec_command(
-            text=True, timeout=remaining_seconds(deadline)
-        )
+        result = shell_command.exec_command(text=True, deadline=deadline)
     except subprocess.TimeoutExpired as e:
         raise VerificationTimeoutError from e
     return result.returncode == 0

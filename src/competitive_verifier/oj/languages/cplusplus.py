@@ -1,10 +1,8 @@
-import functools
 import os
 import pathlib
 import platform
 import shlex
 import shutil
-from collections.abc import Mapping
 from logging import getLogger
 from typing import Any
 
@@ -94,10 +92,9 @@ def _cplusplus_list_depending_files(
     return [pathlib.Path(path).resolve() for path in makefile_rule[1:]]
 
 
-@functools.cache
 def _cplusplus_list_defined_macros(
-    path: pathlib.Path, *, cxx: pathlib.Path, cxx_flags: tuple[str, ...]
-) -> Mapping[str, str]:
+    path: pathlib.Path, *, cxx: pathlib.Path, cxx_flags: list[str]
+) -> dict[str, str]:
     command = [str(cxx), *cxx_flags, "-dM", "-E", str(path)]
     data = command_stdout(command)
     define: dict[str, str] = {}
@@ -198,7 +195,7 @@ class CPlusPlusLanguage(Language):
                 macros = _cplusplus_list_defined_macros(
                     path.resolve(),
                     cxx=env.cxx,
-                    cxx_flags=(*env.cxx_flags, "-I", str(basedir)),
+                    cxx_flags=[*env.cxx_flags, "-I", str(basedir)],
                 )
 
                 # convert macros to attributes
@@ -247,6 +244,11 @@ class CPlusPlusLanguage(Language):
     def list_environments(
         self, path: pathlib.Path, *, basedir: pathlib.Path
     ) -> list[CPlusPlusLanguageEnvironment]:
+        return self.list_attributes_and_environments(path, basedir=basedir)[1]
+
+    def list_attributes_and_environments(
+        self, path: pathlib.Path, *, basedir: pathlib.Path
+    ) -> tuple[dict[str, Any], list[CPlusPlusLanguageEnvironment]]:
         attributes = self.list_attributes(path, basedir=basedir)
         envs: list[CPlusPlusLanguageEnvironment] = []
         for env in self._list_environments():
@@ -255,4 +257,4 @@ class CPlusPlusLanguage(Language):
             if env.is_clang() and _IGNORE_IF_CLANG in attributes:
                 continue
             envs.append(env)
-        return envs
+        return attributes, envs

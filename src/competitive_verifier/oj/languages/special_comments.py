@@ -1,5 +1,4 @@
 # Python Version: 3.x
-import functools
 import pathlib
 import re
 from collections.abc import Iterable, Mapping
@@ -15,7 +14,6 @@ SPECIAL_COMMENTS_PATTERN = re.compile(
 
 
 # special comments like Vim and Python: see https://www.python.org/dev/peps/pep-0263/
-@functools.cache
 def list_special_comments(path: pathlib.Path) -> Mapping[str, str]:
     attributes: dict[str, str] = {}
     for line in read_text_normalized(path).splitlines():
@@ -38,7 +36,6 @@ def _unquote(s: str) -> str:
     return s
 
 
-@functools.cache
 def list_embedded_urls(path: pathlib.Path) -> Iterable[str]:
     pattern = re.compile(
         r"""['"`]?https?://\S*"""

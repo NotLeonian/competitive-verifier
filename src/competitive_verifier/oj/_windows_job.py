@@ -98,8 +98,8 @@ def popen(
     cwd: str | None,
     stdin: BinaryIO | int | None,
     stdout: int | None,
-    stderr: TextIO | None,
-) -> Generator[subprocess.Popen[str], None, None]:
+    stderr: TextIO | int | None,
+) -> Generator[subprocess.Popen[bytes], None, None]:
     """Start a command in its own Job Object and terminate the job on exit."""
     with (
         _handle(_kernel32.CreateJobObjectW(None, None)) as job,
@@ -111,11 +111,11 @@ def popen(
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
-            encoding="utf-8",
             creationflags=CREATE_SUSPENDED,
         ) as proc,
     ):
         assigned = False
+        timeout_error = None
         try:
             with _handle(
                 _kernel32.OpenProcess(
@@ -127,6 +127,9 @@ def popen(
                 assigned = True
             _resume_primary_thread(proc.pid)
             yield proc
+        except subprocess.TimeoutExpired as exc:
+            timeout_error = exc
+            raise
         finally:
             if not assigned:
                 proc.kill()
@@ -134,3 +137,7 @@ def popen(
                 error = ctypes.WinError(ctypes.get_last_error())
                 proc.kill()
                 raise error
+            elif timeout_error is not None:
+                # Windows collects partial output from reader threads. Stop every
+                # owner of the pipes before waiting for those threads to finish.
+                timeout_error.output, timeout_error.stderr = proc.communicate()

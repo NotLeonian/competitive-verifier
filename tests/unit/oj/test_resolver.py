@@ -15,7 +15,6 @@ from competitive_verifier.models import (
 from competitive_verifier.oj.languages import VerificationConfig
 from competitive_verifier.oj.languages.cplusplus import (
     CPlusPlusLanguage,
-    OjVerifyCPlusPlusConfig,
     OjVerifyCPlusPlusConfigEnv,
 )
 from competitive_verifier.oj.languages.python import PythonLanguageEnvironment
@@ -107,34 +106,58 @@ def test_resolved_commands_survive_checkout_relocation(
         assert verification.run() == ResultStatus.SUCCESS
 
 
-def test_cpp_macros_cached_per_environment(
-    tmp_path: pathlib.Path, mocker: MockerFixture
+def test_cpp_macros_read_once_per_environment_and_resolution(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
 ):
-    source = tmp_path / "check.cpp"
-    source.touch()
+    monkeypatch.chdir(tmp_path)
+    source = pathlib.Path("check.cpp")
+    source.write_text('#include "flags.hpp"\n')
+    header = pathlib.Path("flags.hpp")
+    header.write_text("#define STANDALONE\n")
     environments = [("g++", "-O2"), ("g++", "-O3"), ("clang++", "-O2")]
-    config = OjVerifyCPlusPlusConfig(
-        environments=[
-            OjVerifyCPlusPlusConfigEnv(CXX=cxx, CXXFLAGS=[flag])
-            for cxx, flag in environments
-        ]
-    )
-    language = CPlusPlusLanguage(config=config)
+    config = VerificationConfig()
+    config.languages.cpp.environments = [
+        OjVerifyCPlusPlusConfigEnv(CXX=cxx, CXXFLAGS=[flag])
+        for cxx, flag in environments
+    ]
+    resolver = OjResolver(include=["."], exclude=[], config=config)
+    mocker.patch("competitive_verifier.oj.resolver.git.ls_files", return_value=[source])
+    mocker.patch.object(CPlusPlusLanguage, "list_dependencies", return_value=[source])
+
+    def preprocess(command: list[str]) -> str:
+        return header.read_text()
+
     run = mocker.patch(
         "competitive_verifier.oj.languages.cplusplus.command_stdout",
-        return_value="#define STANDALONE\n",
+        side_effect=preprocess,
     )
 
-    assert "STANDALONE" in language.list_attributes(source, basedir=tmp_path)
-    assert len(language.list_environments(source, basedir=tmp_path)) == len(
-        environments
-    )
-    assert run.call_args_list == [
+    calls = [
         mocker.call(
             [cxx, flag, "-I", str(tmp_path), "-dM", "-E", str(source.resolve())]
         )
         for cxx, flag in environments
     ]
+    first = resolver.resolve(bundle=False).files[source]
+    assert "STANDALONE" in first.document_attributes
+    assert len(first.verification_list) == len(environments)
+    assert run.call_args_list == calls
+
+    header.write_text("#define IGNORE\n")
+    second = resolver.resolve(bundle=False).files[source]
+    assert "IGNORE" in second.document_attributes
+    assert not second.verification_list
+    assert run.call_args_list == calls * 2
+
+    source.write_text(
+        "// competitive-verifier: STANDALONE\n"
+        "// competitive-verifier: IGNORE_IF_GCC\n"
+        "// https://example.org/\n"
+    )
+    third = resolver.resolve(bundle=False).files[source]
+    assert third.document_attributes["links"] == ["https://example.org/"]
+    assert [v.name for v in third.verification_list] == ["clang++"]
+    assert run.call_args_list == calls * 2
 
 
 def test_python_commands_preserve_configured_pythonpath(

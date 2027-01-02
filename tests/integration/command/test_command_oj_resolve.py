@@ -2,21 +2,13 @@ import json
 from typing import Protocol
 
 import pytest
-from pytest_mock import MockerFixture
 
 from competitive_verifier import app
 from competitive_verifier.exec import command_stdout
-from competitive_verifier.oj.languages import special_comments
 
 from .data.integration_data import IntegrationData
 from .data.rust import RustWithoutConfigData
 from .types import FilePaths
-
-
-@pytest.fixture
-def setenv_resolve(mocker: MockerFixture):
-    special_comments.list_special_comments.cache_clear()
-    special_comments.list_embedded_urls.cache_clear()
 
 
 class _ArgsFunc(Protocol):
@@ -66,7 +58,6 @@ class Rust199Data(RustWithoutConfigData):
 @pytest.mark.usefixtures("additional_path")
 @pytest.mark.order(-1000)
 class TestCommandOjResolve:
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_oj_resolve_by_lang_data(
         self,
         make_args: _ArgsFunc,
@@ -94,7 +85,6 @@ class TestCommandOjResolve:
 
         integration_data.assert_oj_resolve()
 
-    @pytest.mark.usefixtures("setenv_resolve")
     @pytest.mark.parametrize("integration_data", [Rust199Data], indirect=True)
     def test_oj_resolve_rust_1_99(
         self,
@@ -107,7 +97,6 @@ class TestCommandOjResolve:
             pytest.skip(f"RustData1.99 requires rustc 1.99.0, found {version}")
         self.test_oj_resolve_by_lang_data(make_args, integration_data, capfd)
 
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_without_include_exclude(
         self,
         make_args: _ArgsFunc,
@@ -204,7 +193,6 @@ class TestCommandOjResolve:
         }
 
     @pytest.mark.parametrize("bundle", [True, False])
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_with_include1(
         self,
         make_args: _ArgsFunc,
@@ -266,7 +254,6 @@ class TestCommandOjResolve:
             },
         }
 
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_with_include2(
         self,
         make_args: _ArgsFunc,
@@ -315,7 +302,6 @@ class TestCommandOjResolve:
             },
         }
 
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_with_exclude1(
         self,
         make_args: _ArgsFunc,
@@ -376,7 +362,6 @@ class TestCommandOjResolve:
             },
         }
 
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_with_exclude2(
         self,
         make_args: _ArgsFunc,
@@ -449,7 +434,6 @@ class TestCommandOjResolve:
             },
         }
 
-    @pytest.mark.usefixtures("setenv_resolve")
     def test_cpp_no_macros(
         self,
         make_args: _ArgsFunc,

@@ -3,7 +3,9 @@ import pathlib
 import socket
 import subprocess
 import sys
-from typing import BinaryIO
+from typing import BinaryIO, TextIO
+
+from competitive_verifier.exec import ProcessResult
 
 
 class SubreaperUnavailableError(RuntimeError):
@@ -15,10 +17,12 @@ def run(
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
+    stdout: int | None,
+    stderr: TextIO | int | None,
     timeout: float | None,
-    cwd: str | None = None,
-    capture_stdout: bool = True,
-) -> tuple[str, int, float] | tuple[None, None, float]:
+    deadline: float,
+    cwd: str | None,
+) -> ProcessResult:
     supervisor = pathlib.Path(__file__).with_name("_linux_supervisor.py")
     control, child = socket.socketpair()
     with (
@@ -28,18 +32,19 @@ def run(
             [sys.executable, "-I", "-S", str(supervisor), str(child.fileno())],
             cwd=cwd,
             stdin=stdin,
-            stdout=subprocess.PIPE if capture_stdout else None,
-            stderr=sys.stderr if capture_stdout else None,
+            stdout=stdout,
+            stderr=stderr,
             pass_fds=(child.fileno(),),
             start_new_session=True,
         ) as process,
     ):
         child.close()
         try:
-            control.sendall(json.dumps([command, env, timeout]).encode("ascii") + b"\n")
+            request = json.dumps([command, env, timeout, deadline])
+            control.sendall(request.encode("ascii") + b"\n")
             # The target inherits stdout. Only the supervisor holds the control
             # socket, so target output cannot be mistaken for an exit status.
-            stdout, _ = process.communicate()
+            output, errors = process.communicate()
             with control.makefile("rb") as report:
                 status = report.readline()
         finally:
@@ -59,10 +64,5 @@ def run(
         if errno is None:
             raise RuntimeError(message)
         raise OSError(errno, message, filename)
-    returncode, elapsed = json.loads(status)
-    if returncode is None:
-        return None, None, elapsed
-    # Match Popen's UTF-8 text mode, but discard partial output on timeout
-    # before decoding: the last multibyte character might be incomplete.
-    answer = (stdout or b"").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    return answer, returncode, elapsed
+    returncode, elapsed, deadline_expired = json.loads(status)
+    return ProcessResult(returncode, elapsed, output, errors, deadline_expired)
