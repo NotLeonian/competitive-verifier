@@ -29,6 +29,7 @@ from competitive_verifier.models import (
 )
 from competitive_verifier.oj.oj_test import (
     OjTestArguments,
+    measure_command,
     single_case,
     special_judge,
 )
@@ -75,6 +76,7 @@ def soon() -> float:
 
 def test_remaining_seconds():
     assert remaining_seconds(float("inf")) is None
+    assert remaining_seconds(float("-inf")) == 0
     assert remaining_seconds(time.perf_counter() - 1) == 0
     remaining = remaining_seconds(time.perf_counter() + 100)
     assert remaining is not None
@@ -84,6 +86,14 @@ def test_remaining_seconds():
 def test_exec_command_timeout():
     with pytest.raises(subprocess.TimeoutExpired):
         exec_command(SLEEP, timeout=0.05)
+
+
+@pytest.mark.usefixtures("without_linux_supervisor")
+def test_negative_infinite_timeout_precedes_finite_deadline():
+    command = [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        exec_command(command, timeout=float("-inf"), deadline=time.perf_counter() + 5)
+    assert exc.value.timeout == float("-inf")
 
 
 def test_timed_command_inherits_output(capfd: pytest.CaptureFixture[str]):
@@ -203,20 +213,59 @@ def test_command_with_large_finite_timeout(capture_output: bool):
 
 
 @pytest.mark.usefixtures("posix_fallback")
+def test_timeout_precedes_assembling_captured_output(mocker: MockerFixture):
+    communicate = subprocess.Popen[bytes].communicate
+
+    def slow_timeout(
+        proc: subprocess.Popen[bytes], *, timeout: float
+    ) -> tuple[bytes | None, bytes | None]:
+        try:
+            return communicate(proc, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Model a child exiting while communicate joins its buffered output
+            # to build the exception, after the timeout has already expired.
+            proc.wait(timeout=5)
+            raise
+
+    mocker.patch.object(subprocess.Popen, "communicate", slow_timeout)
+    program = "import time; print('out', flush=True); time.sleep(0.25)"
+    result = measure_command([sys.executable, "-c", program], timeout=0.05)
+    assert (result.returncode, result.answer) == (None, None)
+
+
+@pytest.mark.usefixtures("posix_fallback")
+def test_incremental_capture_of_both_pipes():
+    program = (
+        "import sys, time\n"
+        "for _ in range(8):\n"
+        "    sys.stdout.buffer.write(b'a' * 131072)\n"
+        "    sys.stderr.buffer.write(b'b' * 131072)\n"
+        "time.sleep(0.25)\n"
+        "sys.stdout.buffer.write(b'out')\n"
+        "sys.stderr.buffer.write(b'err')\n"
+    )
+    result = exec_command(
+        [sys.executable, "-c", program], capture_output=True, timeout=5
+    )
+    assert result.stdout == b"a" * 1048576 + b"out"
+    assert result.stderr == b"b" * 1048576 + b"err"
+
+
+@pytest.mark.usefixtures("posix_fallback")
 def test_completed_process_keeps_exit_code_after_late_poll(mocker: MockerFixture):
     deadline = time.perf_counter() + 5
-    clock = mocker.patch("competitive_verifier.oj.oj_test.time")
+    clock = mocker.patch("competitive_verifier.oj._posix_run.time")
     clock.perf_counter.return_value = deadline - 5
 
-    def late_poll(
-        proc: subprocess.Popen[bytes], *, timeout: float
-    ) -> tuple[None, None]:
-        proc.wait(timeout=timeout)
+    wait = subprocess.Popen[bytes].wait
+
+    def late_poll(proc: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        status = wait(proc, timeout=timeout)
         # The caller can resume after the deadline even when the child exited in time.
         clock.perf_counter.return_value = deadline + 1
-        return None, None
+        return status
 
-    mocker.patch.object(subprocess.Popen, "communicate", late_poll)
+    mocker.patch.object(subprocess.Popen, "wait", late_poll)
     result = exec_command(
         [sys.executable, "-c", "raise SystemExit(17)"], deadline=deadline
     )
@@ -396,7 +445,7 @@ def test_deadline_expires_during_startup(case_file: pathlib.Path):
 @pytest.mark.usefixtures("posix_fallback")
 def test_captured_output_when_startup_exhausts_deadline(mocker: MockerFixture):
     deadline = time.perf_counter() + 5
-    clock = mocker.patch("competitive_verifier.oj.oj_test.time")
+    clock = mocker.patch("competitive_verifier.oj._posix_run.time")
     clock.perf_counter.return_value = deadline - 5
 
     def delayed_enter(proc: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:

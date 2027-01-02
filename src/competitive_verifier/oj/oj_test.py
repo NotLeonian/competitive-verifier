@@ -1,11 +1,9 @@
-import contextlib
 import math
 import os
 import pathlib
 import platform
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -25,7 +23,6 @@ from competitive_verifier.models import (
     TestcaseResult,
     VerificationResult,
     VerificationTimeoutError,
-    remaining_seconds,
 )
 
 from . import gnu
@@ -33,6 +30,11 @@ from .format import Printer, green, red
 
 if sys.platform == "linux":
     from . import _linux_run
+
+if sys.platform == "win32":
+    from ._windows_job import run as _run_fallback
+else:
+    from ._posix_run import run as _run_fallback
 
 logger = getLogger(__name__)
 
@@ -51,68 +53,6 @@ class OjExecInfo:
     """The maximum memory usage of the executed command in megabytes"""
     returncode: int | None
     """The returncode of the executed command"""
-
-
-if sys.platform == "win32":
-    from ._windows_job import popen as _popen_command
-else:
-
-    @contextlib.contextmanager
-    def _popen_command(
-        command: list[str] | str,
-        *,
-        env: dict[str, str] | None,
-        cwd: str | None,
-        stdin: BinaryIO | int | None,
-        stdout: int | None,
-        stderr: TextIO | int | None,
-    ) -> Generator[subprocess.Popen[bytes], None, None]:
-        with subprocess.Popen(
-            command,
-            shell=isinstance(command, str),
-            env=env,
-            cwd=cwd,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-        ) as proc:
-            timeout_error = None
-            try:
-                yield proc
-            except subprocess.TimeoutExpired as exc:
-                timeout_error = exc
-                raise
-            finally:
-                # The group can outlive its leader. Descendants that changed
-                # sessions are outside the reach of this fallback.
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                if timeout_error is not None and (proc.stdout or proc.stderr):
-                    # Reap the leader first so communicate's final wait cannot
-                    # time out and lose buffered output. Detached children may
-                    # still hold the pipes open, so bound the drain itself.
-                    proc.wait()
-                    try:
-                        timeout_error.output, timeout_error.stderr = proc.communicate(
-                            timeout=0.05
-                        )
-                    except subprocess.TimeoutExpired as partial:
-                        if proc.stdout is not None:
-                            timeout_error.output = partial.output or b""
-                        if proc.stderr is not None:
-                            timeout_error.stderr = partial.stderr or b""
-
-
-def _start_command_timer(
-    command: list[str] | str, *, timeout: float | None, deadline: float
-) -> float:
-    """Start the command's own time limit after process startup."""
-    started = time.perf_counter()
-    if started >= deadline:
-        # Let the process manager terminate the child and collect any output.
-        raise subprocess.TimeoutExpired(command, 0)
-    return math.inf if timeout is None else started + timeout
 
 
 def run_process(
@@ -150,45 +90,17 @@ def run_process(
     begin = time.perf_counter()
     if begin >= deadline:
         return ProcessResult(None, 0.0, deadline_expired=True)
-    limit = math.inf
-    leader_status = None
-    try:
-        with _popen_command(
-            command,
-            env=env,
-            cwd=cwd,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-        ) as proc:
-            limit = _start_command_timer(command, timeout=timeout, deadline=deadline)
-            end = min(deadline, limit)
-            # Inherited pipes can outlive the leader. Poll it regularly while
-            # draining them and keep all waits within signed 32-bit milliseconds.
-            max_wait = 0.1 if proc.stdout or proc.stderr else (2**31 - 1) // 1000
-            while True:
-                remaining = remaining_seconds(end)
-                wait = max_wait if remaining is None else min(remaining, max_wait)
-                try:
-                    output, errors = proc.communicate(timeout=wait)
-                    break
-                except subprocess.TimeoutExpired:
-                    leader_status = proc.poll()
-                    if leader_status is not None or remaining_seconds(end) == 0:
-                        # Let the context manager stop descendants and drain
-                        # remaining output, preserving the status from before cleanup.
-                        raise
-            finished = time.perf_counter()
-    except subprocess.TimeoutExpired as error:
-        return ProcessResult(
-            leader_status,
-            time.perf_counter() - begin,
-            error.output,
-            error.stderr,
-            deadline_expired=leader_status is None and deadline < limit,
-        )
-    # A timed wait may observe a completed process on a late poll.
-    return ProcessResult(proc.returncode, finished - begin, output, errors)
+    return _run_fallback(
+        command,
+        env=env,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        timeout=timeout,
+        deadline=deadline,
+        cwd=cwd,
+        begin=begin,
+    )
 
 
 def _run_timed_command(

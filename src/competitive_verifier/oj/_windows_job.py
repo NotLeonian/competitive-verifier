@@ -1,10 +1,15 @@
 import ctypes
+import math
 import subprocess
 import sys
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from ctypes import wintypes
 from typing import BinaryIO, TextIO
+
+from competitive_verifier.exec import ProcessResult
+from competitive_verifier.models import remaining_seconds
 
 if sys.platform != "win32":
     raise ImportError("Windows Job Objects are only available on Windows")
@@ -141,3 +146,67 @@ def popen(
                 # Windows collects partial output from reader threads. Stop every
                 # owner of the pipes before waiting for those threads to finish.
                 timeout_error.output, timeout_error.stderr = proc.communicate()
+
+
+def _start_command_timer(
+    command: list[str] | str, *, timeout: float | None, deadline: float
+) -> float:
+    """Start the command's own time limit after process startup."""
+    started = time.perf_counter()
+    if started >= deadline:
+        # Let the process manager terminate the child and collect any output.
+        raise subprocess.TimeoutExpired(command, 0)
+    return math.inf if timeout is None else started + timeout
+
+
+def run(
+    command: list[str] | str,
+    *,
+    env: dict[str, str] | None,
+    stdin: BinaryIO | int | None,
+    stdout: int | None,
+    stderr: TextIO | int | None,
+    timeout: float | None,
+    deadline: float,
+    cwd: str | None,
+    begin: float,
+) -> ProcessResult:
+    limit = math.inf
+    leader_status = None
+    try:
+        with popen(
+            command,
+            env=env,
+            cwd=cwd,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+        ) as proc:
+            limit = _start_command_timer(command, timeout=timeout, deadline=deadline)
+            end = min(deadline, limit)
+            # On Windows communicate reuses its reader threads between waits.
+            # Poll the leader even when a descendant keeps the pipes open.
+            max_wait = 0.1 if proc.stdout or proc.stderr else (2**31 - 1) // 1000
+            while True:
+                remaining = remaining_seconds(end)
+                wait = max_wait if remaining is None else min(remaining, max_wait)
+                try:
+                    output, errors = proc.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    leader_status = proc.poll()
+                    if leader_status is not None or remaining_seconds(end) == 0:
+                        # Let the context manager stop descendants and drain
+                        # remaining output, preserving the status from before cleanup.
+                        raise
+            finished = time.perf_counter()
+    except subprocess.TimeoutExpired as error:
+        return ProcessResult(
+            leader_status,
+            time.perf_counter() - begin,
+            error.output,
+            error.stderr,
+            deadline_expired=leader_status is None and deadline < limit,
+        )
+    # A timed wait may observe a completed process on a late poll.
+    return ProcessResult(proc.returncode, finished - begin, output, errors)

@@ -28,7 +28,7 @@ def remaining_seconds(deadline: float) -> float | None:
 
     ``None`` if there is no deadline.
     """
-    if math.isinf(deadline):
+    if deadline == math.inf:
         return None
     return max(0.0, deadline - time.perf_counter())
 
