@@ -88,12 +88,29 @@ else:
                 # sessions are outside the reach of this fallback.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                if timeout_error is not None:
-                    # A timeout in communicate's final wait omits buffered output.
-                    # Only retry after EOF: a detached child might still own a pipe.
-                    pipes = [p for p in (proc.stdout, proc.stderr) if p is not None]
-                    if pipes and all(p.closed for p in pipes):
-                        timeout_error.output, timeout_error.stderr = proc.communicate()
+                if timeout_error is not None and (proc.stdout or proc.stderr):
+                    # Reap the leader first so communicate's final wait cannot
+                    # time out and lose buffered output. Detached children may
+                    # still hold the pipes open, so bound the drain itself.
+                    proc.wait()
+                    try:
+                        timeout_error.output, timeout_error.stderr = proc.communicate(
+                            timeout=0.05
+                        )
+                    except subprocess.TimeoutExpired as partial:
+                        timeout_error.output = partial.output
+                        timeout_error.stderr = partial.stderr
+
+
+def _start_command_timer(
+    command: list[str] | str, *, timeout: float | None, deadline: float
+) -> float:
+    """Start the command's own time limit after process startup."""
+    started = time.perf_counter()
+    if started >= deadline:
+        # Let the process manager terminate the child and collect any output.
+        raise subprocess.TimeoutExpired(command, 0)
+    return math.inf if timeout is None else started + timeout
 
 
 def run_process(
@@ -141,11 +158,7 @@ def run_process(
             stdout=stdout,
             stderr=stderr,
         ) as proc:
-            started = time.perf_counter()
-            if started >= deadline:
-                return ProcessResult(None, started - begin, deadline_expired=True)
-            if timeout is not None:
-                limit = started + timeout
+            limit = _start_command_timer(command, timeout=timeout, deadline=deadline)
             end = min(deadline, limit)
             output, errors = proc.communicate(timeout=remaining_seconds(end))
             finished = time.perf_counter()
@@ -652,9 +665,19 @@ def _run(args: OjTestArguments) -> OjTestResult:
 
     # run tests
     history: list[OjTestcaseResult] = []
-    for t in tests:
-        _check_deadline(args.deadline)
-        history.append(single_case(t.name, t.input_path, t.output_path, args=args))
+    try:
+        for t in tests:
+            _check_deadline(args.deadline)
+            history.append(single_case(t.name, t.input_path, t.output_path, args=args))
+    except VerificationTimeoutError:
+        # A skipped verification would hide failures in the completed cases.
+        if all(case.status == JudgeStatus.AC for case in history):
+            raise
+        logger.warning(
+            "Verification deadline reached after %d of %d cases",
+            len(history),
+            len(tests),
+        )
 
     return summarize(history)
 

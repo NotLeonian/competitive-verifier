@@ -18,6 +18,7 @@ from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
     JudgeStatus,
     Problem,
+    ResultStatus,
     VerificationTimeoutError,
 )
 from competitive_verifier.models import (
@@ -1665,6 +1666,50 @@ class MockCasesProblem(SystemTestCaseProvider):
 
     def iter_system_cases(self) -> list[SystemTestCaseFile]:
         return self.cases
+
+
+@pytest.mark.usefixtures("mock_perf_counter")
+@pytest.mark.parametrize("first_status", list(JudgeStatus))
+@pytest.mark.parametrize("during_case", [False, True], ids=["between", "during"])
+def test_timeout_after_completed_cases(
+    mocker: MockerFixture, first_status: JudgeStatus, during_case: bool
+):
+    cases = [
+        SystemTestCaseFile(name, pathlib.Path(), pathlib.Path())
+        for name in ("first", "second", "third")
+    ]
+    run_case = mocker.patch(
+        f"{OJ_TEST_MODULE}.single_case",
+        side_effect=[
+            make_result("first", first_status),
+            make_result("second", JudgeStatus.AC),
+            VerificationTimeoutError,
+        ],
+    )
+
+    def run():
+        return oj.test(
+            problem=MockCasesProblem(cases),
+            command="dummy",
+            env=None,
+            tle=None,
+            mle=None,
+            error=None,
+            deadline=3.5 if during_case else 1.5,
+        )
+
+    if first_status == JudgeStatus.AC:
+        with pytest.raises(VerificationTimeoutError):
+            run()
+    else:
+        result = run()
+        assert result.status == ResultStatus.FAILURE
+        assert result.testcases is not None
+        assert [(case.name, case.status) for case in result.testcases] == [
+            ("first", first_status),
+            ("second", JudgeStatus.AC),
+        ]
+    assert run_case.call_count == (3 if during_case else 2)
 
 
 def test_oj_test_run(mocker: MockerFixture, subtests: pytest.Subtests):

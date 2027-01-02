@@ -1,6 +1,7 @@
 """Tests that running processes are stopped at the deadline, using real processes."""
 
 import pathlib
+import select
 import shlex
 import socket
 import subprocess
@@ -183,6 +184,26 @@ def test_linux_supervisor_keeps_observed_exit_code(mocker: MockerFixture):
     assert status == 17
 
 
+def test_linux_supervisor_polls_again_after_empty_select(mocker: MockerFixture):
+    if sys.platform != "linux":
+        pytest.skip("requires the Linux supervisor")
+    clock = mocker.patch.object(_linux_supervisor, "time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch.object(_linux_supervisor, "_poll_leader", side_effect=[None, 17])
+
+    def empty_select(timeout: float) -> list[Never]:
+        clock.perf_counter.return_value = 1.0
+        return []
+
+    mocker.patch("selectors.DefaultSelector.select", side_effect=empty_select)
+    control, child_exit = socket.socketpair()
+    with control, child_exit:
+        status = _linux_supervisor.wait_for_exit(
+            mocker.Mock(), control, child_exit, deadline=1.0
+        )
+    assert status == 17
+
+
 @pytest.mark.usefixtures("posix_fallback")
 def test_captured_timeout_after_both_pipes_close():
     program = (
@@ -312,6 +333,30 @@ def test_deadline_expires_during_startup(case_file: pathlib.Path):
             expected_output_path=case_file,
             deadline=soon(),
         )
+
+
+@pytest.mark.usefixtures("posix_fallback")
+def test_captured_output_when_startup_exhausts_deadline(mocker: MockerFixture):
+    deadline = time.perf_counter() + 5
+    clock = mocker.patch("competitive_verifier.oj.oj_test.time")
+    clock.perf_counter.return_value = deadline - 5
+
+    def delayed_enter(proc: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+        # The child writes stderr last, so both streams have data by this point.
+        assert proc.stderr is not None
+        assert select.select([proc.stderr], [], [], 5)[0]
+        clock.perf_counter.return_value = deadline
+        return proc
+
+    mocker.patch.object(subprocess.Popen, "__enter__", delayed_enter)
+    program = (
+        r"import os, time; os.write(1, b'\xff'); os.write(2, b'err'); time.sleep(30)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        exec_command(
+            [sys.executable, "-c", program], capture_output=True, deadline=deadline
+        )
+    assert (exc.value.output, exc.value.stderr) == (b"\xff", b"err")
 
 
 def test_single_case_tle_before_deadline(

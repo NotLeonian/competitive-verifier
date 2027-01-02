@@ -115,10 +115,8 @@ def wait_for_exit(
                 return None
             # epoll stores milliseconds in a signed int.
             remaining = min(remaining, (2**31 - 1) // 1000)
-            events = selector.select(remaining)
-            if not events and time.perf_counter() >= deadline:
-                return None
-            for key, _ in events:
+            # Even an empty poll can race with the leader's exit. Recheck it above.
+            for key, _ in selector.select(remaining):
                 if key.fileobj is control:
                     # The verifier closed the socket and no longer needs this run.
                     return None
