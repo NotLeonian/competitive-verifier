@@ -148,15 +148,12 @@ def popen(
                 timeout_error.output, timeout_error.stderr = proc.communicate()
 
 
-def _start_command_timer(
-    command: list[str] | str, *, timeout: float | None, deadline: float
-) -> float:
-    """Start the command's own time limit after process startup."""
-    started = time.perf_counter()
-    if started >= deadline:
-        # Let the process manager terminate the child and collect any output.
+def _check_startup_budget(
+    command: list[str] | str, *, started: float, end: float
+) -> None:
+    # communicate(timeout=0) can succeed if the child already exited.
+    if started >= end:
         raise subprocess.TimeoutExpired(command, 0)
-    return math.inf if timeout is None else started + timeout
 
 
 def run(
@@ -173,6 +170,7 @@ def run(
 ) -> ProcessResult:
     limit = math.inf
     leader_status = None
+    started = None
     try:
         with popen(
             command,
@@ -182,8 +180,12 @@ def run(
             stdout=stdout,
             stderr=stderr,
         ) as proc:
-            limit = _start_command_timer(command, timeout=timeout, deadline=deadline)
+            started = time.perf_counter()
+            # Start the command timer only if startup left time to run it.
+            if started < deadline and timeout is not None:
+                limit = started + timeout
             end = min(deadline, limit)
+            _check_startup_budget(command, started=started, end=end)
             # On Windows communicate reuses its reader threads between waits.
             # Poll the leader even when a descendant keeps the pipes open.
             max_wait = 0.1 if proc.stdout or proc.stderr else (2**31 - 1) // 1000
@@ -207,6 +209,11 @@ def run(
                         # remaining output, preserving the status from before cleanup.
                         raise
             finished = time.perf_counter()
+    except OSError:
+        failed = time.perf_counter()
+        if started is not None or failed < deadline:
+            raise
+        return ProcessResult(None, failed - begin, deadline_expired=True)
     except subprocess.TimeoutExpired as error:
         return ProcessResult(
             leader_status,

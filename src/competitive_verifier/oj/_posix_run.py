@@ -7,26 +7,39 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
-from typing import BinaryIO, TextIO
+from array import array
+from contextlib import ExitStack, suppress
+from typing import IO, BinaryIO, TextIO
 
 from competitive_verifier.exec import ProcessResult
 from competitive_verifier.models import remaining_seconds
 
-if sys.platform == "win32":
+if sys.platform != "win32":
+    import fcntl
+    import termios
+else:
     raise ImportError("POSIX process groups are unavailable on Windows")
 
 
-def _read_ready(selector: selectors.BaseSelector, timeout: float) -> bool:
+def _read_ready(selector: selectors.BaseSelector, timeout: float) -> None:
     # Read at most one chunk per stream before checking the leader and deadline.
-    ready = selector.select(timeout)
-    for key, _ in ready:
+    for key, _ in selector.select(timeout):
         chunk = os.read(key.fd, 64 * 1024)
         if chunk:
             key.data.append(chunk)
         else:
             selector.unregister(key.fd)
-    return bool(ready)
+
+
+def _drain_pipe(pipe: IO[bytes] | None, chunks: list[bytes]) -> None:
+    if pipe is None:
+        return
+    # A detached descendant may keep writing. Read exactly the bytes already
+    # buffered at cleanup, even if the verifier is descheduled during the read.
+    pending = array("i", [0])
+    fcntl.ioctl(pipe, termios.FIONREAD, pending)
+    if pending[0]:
+        chunks.append(pipe.read(pending[0]))
 
 
 def _wait(
@@ -68,19 +81,25 @@ def run(
 ) -> ProcessResult:
     output: list[bytes] = []
     errors: list[bytes] = []
-    with (
-        selectors.DefaultSelector() as selector,
-        subprocess.Popen(
-            command,
-            shell=isinstance(command, str),
-            env=env,
-            cwd=cwd,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-        ) as proc,
-    ):
+    with selectors.DefaultSelector() as selector, ExitStack() as stack:
+        try:
+            proc = stack.enter_context(
+                subprocess.Popen(
+                    command,
+                    shell=isinstance(command, str),
+                    env=env,
+                    cwd=cwd,
+                    stdin=stdin,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start_new_session=True,
+                )
+            )
+        except OSError:
+            failed = time.perf_counter()
+            if failed < deadline:
+                raise
+            return ProcessResult(None, failed - begin, deadline_expired=True)
         try:
             started = time.perf_counter()
             # Startup counts against the verification deadline. The command's
@@ -101,13 +120,9 @@ def run(
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
 
-        # The leader's output is now in the pipes. A detached descendant can
-        # still hold a pipe open or keep writing, so don't wait for EOF.
         proc.wait()
-        drain_end = time.perf_counter() + 0.05
-        while selector.get_map() and time.perf_counter() < drain_end:
-            if not _read_ready(selector, 0):
-                break
+        _drain_pipe(proc.stdout, output)
+        _drain_pipe(proc.stderr, errors)
 
     return ProcessResult(
         status,

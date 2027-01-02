@@ -154,9 +154,20 @@ def _run(
             started = time.perf_counter()
             if started >= deadline:
                 return None, 0.0, True
-            with subprocess.Popen(
-                command, shell=isinstance(command, str), env=env, start_new_session=True
-            ) as proc:
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    shell=isinstance(command, str),
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError:
+                # Judge startup here, before sending the result to the verifier.
+                failed = time.perf_counter()
+                if failed < deadline:
+                    raise
+                return None, failed - started, True
+            with proc:
                 try:
                     limit = command_time_limit(time.perf_counter(), timeout, deadline)
                     # Preserve the command's inherited signal mask, but always

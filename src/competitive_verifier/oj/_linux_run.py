@@ -3,6 +3,7 @@ import pathlib
 import socket
 import subprocess
 import sys
+import time
 from typing import BinaryIO, TextIO
 
 from competitive_verifier.exec import ProcessResult
@@ -25,32 +26,37 @@ def run(
 ) -> ProcessResult:
     supervisor = pathlib.Path(__file__).with_name("_linux_supervisor.py")
     control, child = socket.socketpair()
-    with (
-        control,
-        child,
-        subprocess.Popen(
-            [sys.executable, "-I", "-S", str(supervisor), str(child.fileno())],
-            cwd=cwd,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            pass_fds=(child.fileno(),),
-            start_new_session=True,
-        ) as process,
-    ):
-        child.close()
+    with control, child:
+        started = time.perf_counter()
         try:
-            request = json.dumps([command, env, timeout, deadline])
-            control.sendall(request.encode("ascii") + b"\n")
-            # The target inherits stdout. Only the supervisor holds the control
-            # socket, so target output cannot be mistaken for an exit status.
-            output, errors = process.communicate()
-            with control.makefile("rb") as report:
-                status = report.readline()
-        finally:
-            # On interruption, cancel the command before Popen waits for the
-            # supervisor. It must stay alive to reap the detached descendants.
-            control.close()
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-S", str(supervisor), str(child.fileno())],
+                cwd=cwd,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                pass_fds=(child.fileno(),),
+                start_new_session=True,
+            )
+        except OSError:
+            failed = time.perf_counter()
+            if failed < deadline:
+                raise
+            return ProcessResult(None, failed - started, deadline_expired=True)
+        with process:
+            child.close()
+            try:
+                request = json.dumps([command, env, timeout, deadline])
+                control.sendall(request.encode("ascii") + b"\n")
+                # The target inherits stdout. Only the supervisor holds the control
+                # socket, so target output cannot be mistaken for an exit status.
+                output, errors = process.communicate()
+                with control.makefile("rb") as report:
+                    status = report.readline()
+            finally:
+                # On interruption, cancel the command before Popen waits for the
+                # supervisor. It must stay alive to reap the detached descendants.
+                control.close()
 
     if not status or process.returncode:
         raise RuntimeError(

@@ -349,6 +349,36 @@ def test_exit_after_windows_wait_timeout(
     assert result.deadline_expired == (expected is None)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "deadline_expired"),
+    [(0.0, False), (-1.0, False), (float("-inf"), False), (float("-inf"), True)],
+)
+def test_windows_nonpositive_timeout_after_startup(
+    mocker: MockerFixture, timeout: float, deadline_expired: bool
+):
+    if sys.platform != "win32":
+        pytest.skip("requires the Windows runner")
+    popen = mocker.patch.object(_windows_job, "popen")
+    proc = popen.return_value.__enter__.return_value
+    # The child already exited by the time the verifier resumed.
+    proc.returncode = 0
+    proc.communicate.return_value = (b"done", None)
+    mocker.patch.object(_windows_job, "time").perf_counter.return_value = 1.0
+    result = _windows_job.run(
+        PASS,
+        env=None,
+        stdin=None,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        timeout=timeout,
+        deadline=1.0 if deadline_expired else 2.0,
+        cwd=None,
+        begin=0.0,
+    )
+    assert result.returncode is None
+    assert result.deadline_expired == deadline_expired
+
+
 def test_linux_supervisor_deadline_expires_during_target_startup():
     if sys.platform != "linux":
         pytest.skip("requires the Linux supervisor")
@@ -525,6 +555,42 @@ def test_deadline_expires_during_startup(case_file: pathlib.Path):
             expected_output_path=case_file,
             deadline=soon(),
         )
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["in-time", "expired"])
+def test_failed_process_startup(
+    mocker: MockerFixture, case_file: pathlib.Path, expired: bool
+):
+    deadline = time.perf_counter() + 5
+    clock = mocker.patch("time.perf_counter", return_value=deadline - 1)
+    mocker.patch("competitive_verifier.oj.gnu.time_command", return_value=None)
+
+    def fail_launch(*args: object, **kwargs: object) -> Never:
+        if expired:
+            clock.return_value = deadline
+        raise PermissionError
+
+    launch = mocker.patch("subprocess.Popen", side_effect=fail_launch)
+    args = OjTestArguments(
+        command=PASS,
+        problem=Provider(),
+        tle=None,
+        mle=None,
+        error=None,
+        deadline=deadline,
+    )
+    if expired:
+        with pytest.raises(VerificationTimeoutError):
+            single_case("case", case_file, case_file, args=args)
+    else:
+        result = single_case("case", case_file, case_file, args=args)
+        assert result.status == JudgeStatus.RE
+
+    clock.return_value = deadline - 1
+    verification = CommandVerification(command=PASS, compile=PASS)
+    with pytest.raises(VerificationTimeoutError if expired else PermissionError):
+        verification.run_compile_command(deadline=deadline)
+    assert launch.call_count == 2
 
 
 @pytest.mark.usefixtures("posix_fallback")

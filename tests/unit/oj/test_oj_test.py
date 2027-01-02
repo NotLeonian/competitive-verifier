@@ -3,11 +3,12 @@ import os
 import pathlib
 import signal
 import socket
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
-from itertools import chain
+from itertools import chain, count
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
@@ -50,6 +51,8 @@ from tests import LogComparer
 
 if TYPE_CHECKING or sys.platform == "linux":
     from competitive_verifier.oj import _linux_run
+if TYPE_CHECKING or sys.platform != "win32":
+    from competitive_verifier.oj import _posix_run
 
 OJ_TEST_MODULE = "competitive_verifier.oj.oj_test"
 
@@ -1430,6 +1433,32 @@ class TestMeasureCommand:
         program = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
         measured = measure_command([sys.executable, "-c", program], timeout=10)
         assert (measured.answer, measured.returncode) == ("", -signal.SIGTERM)
+
+    def test_posix_output_after_delayed_cleanup(self, mocker: MockerFixture):
+        if sys.platform == "win32":
+            pytest.skip("requires POSIX pipes")
+
+        def wait_for_exit(proc: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+            proc.wait(timeout=5)
+            return proc
+
+        # Both pipes still contain the entire output when cleanup starts.
+        mocker.patch.object(subprocess.Popen, "__enter__", wait_for_exit)
+        clock = mocker.patch.object(_posix_run, "time")
+        clock.perf_counter.side_effect = count(step=0.1)
+        program = "import os; os.write(1, b'out'); os.write(2, b'err')"
+        result = _posix_run.run(
+            [sys.executable, "-c", program],
+            env=None,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=None,
+            deadline=float("inf"),
+            cwd=None,
+            begin=0,
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"out", b"err")
 
     def test_failed_exec(self, tmp_path: pathlib.Path):
         with pytest.raises(FileNotFoundError):
