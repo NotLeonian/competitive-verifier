@@ -329,6 +329,15 @@ def _check_deadline(deadline: float) -> None:
         raise VerificationTimeoutError
 
 
+def _open_test_input(path: pathlib.Path, deadline: float) -> BinaryIO:
+    _check_deadline(deadline)
+    try:
+        return path.open("rb")
+    except OSError:
+        _check_deadline(deadline)
+        raise
+
+
 def _read_expected_output(path: pathlib.Path, deadline: float) -> str:
     if deadline == math.inf:
         return path.read_text()
@@ -494,7 +503,7 @@ def single_case(
         logger.info("%s: start", test_name)
 
         # run the binary
-        with test_input_path.open("rb") as input_file:
+        with _open_test_input(test_input_path, args.deadline) as input_file:
             info = measure_command(
                 args.command,
                 env=args.env,

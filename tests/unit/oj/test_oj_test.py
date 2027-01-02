@@ -1123,9 +1123,9 @@ def test_deadline_while_reading_expected_output(
     compare.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["open", "read", "decode"])
+@pytest.mark.parametrize("operation", ["open-input", "open-output", "read", "decode"])
 @pytest.mark.parametrize("expired", [False, True], ids=["in-time", "expired"])
-def test_expected_output_failure(
+def test_case_file_failure(
     mocker: MockerFixture, tmp_path: pathlib.Path, operation: str, expired: bool
 ):
     case = tmp_path / "case"
@@ -1147,12 +1147,15 @@ def test_expected_output_failure(
             clock.perf_counter.return_value = 1.0
         raise error
 
-    output = mocker.MagicMock(spec=pathlib.Path)
-    if operation == "open":
-        output.open.side_effect = fail
+    failing_path = mocker.MagicMock(spec=pathlib.Path)
+    if operation in ("open-input", "open-output"):
+        failing_path.open.side_effect = fail
     else:
-        output.open.return_value.__enter__.return_value.read.side_effect = fail
-    cases = [SystemTestCaseFile("last", case, output)]
+        failing_path.open.return_value.__enter__.return_value.read.side_effect = fail
+    input_path, output_path = (
+        (failing_path, case) if operation == "open-input" else (case, failing_path)
+    )
+    cases = [SystemTestCaseFile("last", input_path, output_path)]
 
     def run():
         return oj.test(
@@ -1165,9 +1168,11 @@ def test_expected_output_failure(
             deadline=1.0,
         )
 
-    with pytest.raises(VerificationTimeoutError if expired else type(error)):
+    with pytest.raises(VerificationTimeoutError if expired else type(error)) as exc:
         run()
-    if expired:
+    if not expired:
+        assert exc.value is error
+    else:
         clock.perf_counter.return_value = 0.0
         cases.insert(0, SystemTestCaseFile("first", case, case))
         result = run()
