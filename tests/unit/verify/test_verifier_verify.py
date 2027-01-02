@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import pathlib
+import subprocess
 from typing import Any, NamedTuple
 
 import pytest
@@ -18,6 +19,7 @@ from competitive_verifier.models import (
     LocalProblemVerification,
     ProblemVerification,
     ResultStatus,
+    ShellCommand,
     Verification,
     VerificationInput,
     VerificationResult,
@@ -1328,6 +1330,26 @@ def test_verify_timeout(
     result = verifier.verify()
     assert result == VerifyCommandResult.model_validate(expected)
     download.assert_not_called()
+
+
+def test_verify_compile_timeout(mocker: MockerFixture):
+    verification = CommandVerification(command="test", compile="build")
+    verifier = MockVerifier(
+        {"files": {"check.cpp": {"verification": verification}}},
+        verification_time=dt.datetime(2007, 1, 2, 15, 4, 5),
+    )
+    mocker.patch("time.perf_counter", return_value=1.0)
+    run = mocker.patch.object(
+        ShellCommand,
+        "exec_command",
+        side_effect=subprocess.TimeoutExpired("build", verifier.timeout),
+    )
+
+    result = verifier.verify()
+
+    run.assert_called_once_with(text=True, deadline=1.0 + verifier.timeout)
+    checks = result.files[pathlib.Path("check.cpp")].verifications
+    assert [check.status for check in checks] == [ResultStatus.SKIPPED]
 
 
 @pytest.mark.usefixtures("mock_perf_counter", "mock_update_cloned_repository")

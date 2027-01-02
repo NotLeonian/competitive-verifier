@@ -13,6 +13,10 @@ from competitive_verifier.models import (
     VerificationInput,
 )
 from competitive_verifier.oj.languages import VerificationConfig
+from competitive_verifier.oj.languages.cplusplus import (
+    CPlusPlusLanguage,
+    OjVerifyCPlusPlusConfigEnv,
+)
 from competitive_verifier.oj.languages.python import PythonLanguageEnvironment
 from competitive_verifier.oj.languages.rust import RustLanguageEnvironment
 from competitive_verifier.oj.resolver import OjResolver
@@ -100,6 +104,60 @@ def test_resolved_commands_survive_checkout_relocation(
     if extension in {"py", "custom"}:
         assert verification.run_compile_command()
         assert verification.run() == ResultStatus.SUCCESS
+
+
+def test_cpp_macros_read_once_per_environment_and_resolution(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+):
+    monkeypatch.chdir(tmp_path)
+    source = pathlib.Path("check.cpp")
+    source.write_text('#include "flags.hpp"\n')
+    header = pathlib.Path("flags.hpp")
+    header.write_text("#define STANDALONE\n")
+    environments = [("g++", "-O2"), ("g++", "-O3"), ("clang++", "-O2")]
+    config = VerificationConfig()
+    config.languages.cpp.environments = [
+        OjVerifyCPlusPlusConfigEnv(CXX=cxx, CXXFLAGS=[flag])
+        for cxx, flag in environments
+    ]
+    resolver = OjResolver(include=["."], exclude=[], config=config)
+    mocker.patch("competitive_verifier.oj.resolver.git.ls_files", return_value=[source])
+    mocker.patch.object(CPlusPlusLanguage, "list_dependencies", return_value=[source])
+
+    def preprocess(command: list[str]) -> str:
+        return header.read_text()
+
+    run = mocker.patch(
+        "competitive_verifier.oj.languages.cplusplus.command_stdout",
+        side_effect=preprocess,
+    )
+
+    calls = [
+        mocker.call(
+            [cxx, flag, "-I", str(tmp_path), "-dM", "-E", str(source.resolve())]
+        )
+        for cxx, flag in environments
+    ]
+    first = resolver.resolve(bundle=False).files[source]
+    assert "STANDALONE" in first.document_attributes
+    assert len(first.verification_list) == len(environments)
+    assert run.call_args_list == calls
+
+    header.write_text("#define IGNORE\n")
+    second = resolver.resolve(bundle=False).files[source]
+    assert "IGNORE" in second.document_attributes
+    assert not second.verification_list
+    assert run.call_args_list == calls * 2
+
+    source.write_text(
+        "// competitive-verifier: STANDALONE\n"
+        "// competitive-verifier: IGNORE_IF_GCC\n"
+        "// https://example.org/\n"
+    )
+    third = resolver.resolve(bundle=False).files[source]
+    assert third.document_attributes["links"] == ["https://example.org/"]
+    assert [v.name for v in third.verification_list] == ["clang++"]
+    assert run.call_args_list == calls * 2
 
 
 def test_python_commands_preserve_configured_pythonpath(

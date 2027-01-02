@@ -26,6 +26,7 @@ from .verification import (
     Verification,
     VerificationParams,
     VerificationTimeoutError,
+    remaining_seconds,
 )
 
 __all__ = [
@@ -60,4 +61,5 @@ __all__ = [
     "VerificationResult",
     "VerificationTimeoutError",
     "VerifyCommandResult",
+    "remaining_seconds",
 ]

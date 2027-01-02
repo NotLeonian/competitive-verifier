@@ -1,13 +1,16 @@
 import contextlib
+import math
 import os
 import pathlib
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from functools import cache
 from logging import getLogger
 from typing import Protocol
+
+from competitive_verifier.exec import exec_command
+from competitive_verifier.models import VerificationTimeoutError, remaining_seconds
 
 logger = getLogger(__name__)
 
@@ -66,14 +69,22 @@ class GnuTimeWrapper(contextlib.AbstractContextManager["GnuTimeRunner"]):
     _gnu_time: str | None
     _runner: GnuTimeRunner
 
-    def __init__(self, *, enabled: bool = True) -> None:
+    def __init__(self, *, enabled: bool = True, deadline: float = math.inf) -> None:
         super().__init__()
-        self._gnu_time = time_command() if enabled else None
+        self._deadline = deadline
+        self._gnu_time = time_command(deadline=deadline) if enabled else None
         self._runner = _GnuTimeRunnerDummy()
 
     def __enter__(self):
         if self._gnu_time:
-            tmpdir = tempfile.TemporaryDirectory()
+            if remaining_seconds(self._deadline) == 0:
+                raise VerificationTimeoutError
+            try:
+                tmpdir = tempfile.TemporaryDirectory()
+            except OSError as exc:
+                if remaining_seconds(self._deadline) == 0:
+                    raise VerificationTimeoutError from exc
+                raise
             self._runner = _GnuTimeRunnerImpl(
                 gnu_time=self._gnu_time,
                 tmpdir=tmpdir,
@@ -85,29 +96,47 @@ class GnuTimeWrapper(contextlib.AbstractContextManager["GnuTimeRunner"]):
         self._runner.clean()
 
 
-@cache
-def time_command() -> str | None:
-    if os.name == "nt":
-        return None
+class _TimeCommand:
+    """Cache completed discovery across verifications with different deadlines."""
 
-    cmds = ["time", "gtime"]
-    if os.name == "posix":
-        cmds += ["/bin/time", "/usr/bin/time"]
-    return _find_gnu_time(cmds)
+    _resolved = False
+    _command: str | None = None
+
+    def __call__(self, *, deadline: float = math.inf) -> str | None:
+        if os.name == "nt":
+            return None
+        if not self._resolved:
+            cmds = ["time", "gtime"]
+            if os.name == "posix":
+                cmds += ["/bin/time", "/usr/bin/time"]
+            self._command = _find_gnu_time(cmds, deadline=deadline)
+            self._resolved = True
+        return self._command
+
+    def cache_clear(self) -> None:
+        self._resolved = False
 
 
-def _find_gnu_time(gnu_time_candidate: list[str]) -> str | None:
+time_command = _TimeCommand()
+
+
+def _find_gnu_time(gnu_time_candidate: list[str], *, deadline: float) -> str | None:
     for gnu_time in gnu_time_candidate:
-        if check_gnu_time(gnu_time):
+        found = check_gnu_time(gnu_time, deadline=deadline)
+        if remaining_seconds(deadline) == 0:
+            raise VerificationTimeoutError
+        if found:
             return gnu_time
     return None
 
 
-def check_gnu_time(gnu_time: str) -> bool:
+def check_gnu_time(gnu_time: str, *, deadline: float = math.inf) -> bool:
+    if remaining_seconds(deadline) == 0:
+        raise VerificationTimeoutError
     try:
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td) / "out"
-            ret = subprocess.run(
+            ret = exec_command(
                 [
                     gnu_time,
                     "-f",
@@ -118,20 +147,20 @@ def check_gnu_time(gnu_time: str) -> bool:
                     "echo",
                     "check_gnu_time",
                 ],
-                encoding="utf-8",
                 capture_output=True,
                 check=True,
+                deadline=deadline,
             )
             if (
                 ret.returncode == 0
-                and ret.stdout.rstrip() == "check_gnu_time"
+                and ret.stdout.rstrip() == b"check_gnu_time"
                 and re.match(r"^\d+ KB$", tmp.read_text("utf-8").strip())
             ):
                 return True
-    except NameError:
-        raise  # NameError is not a runtime error caused by the environment, but a coding mistake
-    except AttributeError:
-        raise  # AttributeError is also a mistake
+    except subprocess.TimeoutExpired as exc:
+        raise VerificationTimeoutError from exc
+    except (NameError, AttributeError, VerificationTimeoutError):
+        raise
     except Exception:
         logger.debug("Failed to check gnu_time: %s", gnu_time, exc_info=True)
     return False

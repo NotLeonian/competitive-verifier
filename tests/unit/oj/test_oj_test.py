@@ -3,21 +3,24 @@ import os
 import pathlib
 import signal
 import socket
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
-from itertools import chain
+from itertools import chain, count
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pytest
 from pytest_mock import MockerFixture, MockType
 
 from competitive_verifier import oj
+from competitive_verifier.exec import ProcessResult
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
     JudgeStatus,
     Problem,
+    ResultStatus,
     VerificationTimeoutError,
 )
 from competitive_verifier.models import (
@@ -27,10 +30,12 @@ from competitive_verifier.models import (
     TestCaseProvider as SystemTestCaseProvider,
 )
 from competitive_verifier.oj.oj_test import (
+    CaseExecutionError,
     OjExecInfo,
     OjTestArguments,
     OjTestcaseResult,
     OjTestResult,
+    compare_answer,
     gnu_time_message,
     measure_command,
     run_command,
@@ -47,6 +52,8 @@ from tests import LogComparer
 
 if TYPE_CHECKING or sys.platform == "linux":
     from competitive_verifier.oj import _linux_run
+if TYPE_CHECKING or sys.platform != "win32":
+    from competitive_verifier.oj import _posix_run
 
 OJ_TEST_MODULE = "competitive_verifier.oj.oj_test"
 
@@ -951,6 +958,232 @@ def test_single_case(
     assert caplog.records == expected_log
 
 
+@pytest.mark.parametrize("checker", [None, pathlib.Path("checker")])
+@pytest.mark.parametrize(
+    ("returncode", "memory", "expected"),
+    [
+        (1, 128, JudgeStatus.RE),
+        (0, 129, JudgeStatus.MLE),
+        (1, 129, JudgeStatus.MLE),
+    ],
+)
+def test_single_case_skips_judging_failed_solution(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    checker: pathlib.Path | None,
+    returncode: int,
+    memory: float,
+    expected: JudgeStatus,
+):
+    case = tmp_path / "case"
+    case.touch()
+    problem = mocker.Mock(spec=SystemTestCaseProvider, checker=checker)
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command",
+        return_value=OjExecInfo(
+            answer="", elapsed=1, memory=memory, returncode=returncode
+        ),
+    )
+    judge = mocker.patch(f"{OJ_TEST_MODULE}.special_judge")
+    compare = mocker.patch(f"{OJ_TEST_MODULE}.compare_answer")
+
+    result = single_case(
+        "case",
+        case,
+        case,
+        args=OjTestArguments(
+            command="solution", problem=problem, error=None, mle=128, tle=None
+        ),
+    )
+
+    assert result.status == expected
+    judge.assert_not_called()
+    compare.assert_not_called()
+
+
+@pytest.mark.parametrize("actual", ["1", "1 "])
+def test_deadline_during_strict_comparison(mocker: MockerFixture, actual: str):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.side_effect = [0.0, 1.0]
+    diagnostic = mocker.patch(f"{OJ_TEST_MODULE}._checked_pairs")
+    with pytest.raises(VerificationTimeoutError):
+        compare_answer(actual, "1", error=None, deadline=1.0)
+    diagnostic.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_strict_wa_survives_deadline_during_whitespace_check(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    interrupted: bool,
+):
+    case = tmp_path / "case"
+    case.write_text("1")
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("1 ", 0.0, None, 0)
+    )
+
+    def pairs(*args: object) -> list[tuple[str, str]]:
+        clock.perf_counter.return_value = 1.0
+        if interrupted:
+            raise VerificationTimeoutError
+        return [("1", "1")]
+
+    diagnostic = mocker.patch(f"{OJ_TEST_MODULE}._checked_pairs", side_effect=pairs)
+    args = OjTestArguments(
+        command="solution",
+        problem=MockCasesProblem([]),
+        error=None,
+        mle=None,
+        tle=None,
+        deadline=1.0,
+    )
+    assert single_case("case", case, case, args=args).status == JudgeStatus.WA
+    diagnostic.assert_called_once()
+    assert "spaces and newlines" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("count", "matches"),
+    [
+        pytest.param(10_000, True, id="during-comparison"),
+        pytest.param(1, True, id="before-ac"),
+        pytest.param(1, False, id="before-wa"),
+    ],
+)
+def test_last_case_deadline_during_numeric_comparison(
+    mocker: MockerFixture, tmp_path: pathlib.Path, count: int, matches: bool
+):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
+    case = tmp_path / "case"
+    case.write_text("1 " * count)
+    problem = MockCasesProblem([SystemTestCaseFile("last", case, case)])
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command",
+        return_value=OjExecInfo("1.0 " * count, 0.0, None, 0),
+    )
+
+    def compare(actual: str, expected: str, *, error: float) -> bool:
+        clock.perf_counter.return_value = 2.0
+        return matches
+
+    comparisons = mocker.patch(
+        f"{OJ_TEST_MODULE}._equal_or_closed_float", side_effect=compare
+    )
+    with pytest.raises(VerificationTimeoutError):
+        oj.test(
+            problem=problem,
+            command="solution",
+            env=None,
+            tle=None,
+            mle=None,
+            error=1e-6,
+            deadline=1.0,
+        )
+    assert comparisons.called
+    if count > 1:
+        assert comparisons.call_count < count
+
+
+def test_deadline_while_reading_expected_output(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+):
+    case = tmp_path / "case"
+    case.touch()
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("", 0.0, None, 0)
+    )
+
+    def read(size: int) -> str:
+        assert clock.perf_counter.return_value < 1.0
+        clock.perf_counter.return_value = 2.0
+        return "x" * size
+
+    output = mocker.MagicMock(spec=pathlib.Path)
+    stream = output.open.return_value.__enter__.return_value
+    stream.read.side_effect = read
+    compare = mocker.patch(f"{OJ_TEST_MODULE}.compare_answer")
+    args = OjTestArguments(
+        command="solution",
+        problem=MockCasesProblem([]),
+        error=None,
+        mle=None,
+        tle=None,
+        deadline=1.0,
+    )
+    with pytest.raises(VerificationTimeoutError):
+        single_case("last", case, output, args=args)
+    stream.read.assert_called_once()
+    compare.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["open-input", "open-output", "read", "decode"])
+@pytest.mark.parametrize("expired", [False, True], ids=["in-time", "expired"])
+def test_case_file_failure(
+    mocker: MockerFixture, tmp_path: pathlib.Path, operation: str, expired: bool
+):
+    case = tmp_path / "case"
+    case.touch()
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("x", 0.0, None, 0)
+    )
+    error = (
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        if operation == "decode"
+        else OSError()
+    )
+
+    def fail(*args: object) -> None:
+        if expired:
+            clock.perf_counter.return_value = 1.0
+        raise error
+
+    failing_path = mocker.MagicMock(spec=pathlib.Path)
+    if operation in ("open-input", "open-output"):
+        failing_path.open.side_effect = fail
+    else:
+        failing_path.open.return_value.__enter__.return_value.read.side_effect = fail
+    input_path, output_path = (
+        (failing_path, case) if operation == "open-input" else (case, failing_path)
+    )
+    cases = [SystemTestCaseFile("last", input_path, output_path)]
+
+    def run():
+        return oj.test(
+            problem=MockCasesProblem(cases),
+            command="solution",
+            env=None,
+            tle=None,
+            mle=None,
+            error=None,
+            deadline=1.0,
+        )
+
+    with pytest.raises(VerificationTimeoutError if expired else type(error)) as exc:
+        run()
+    if not expired:
+        assert exc.value is error
+    else:
+        clock.perf_counter.return_value = 0.0
+        cases.insert(0, SystemTestCaseFile("first", case, case))
+        result = run()
+        assert result.status == ResultStatus.FAILURE
+        assert result.testcases is not None
+        assert [(case.name, case.status) for case in result.testcases] == [
+            ("first", JudgeStatus.WA)
+        ]
+
+
 def test_single_case_error(
     mocker: MockerFixture,
     mock_judge: Problem,
@@ -1124,6 +1357,7 @@ def test_timeout(
     mock_judge: Problem,
     mock_perf_counter: MockType,
 ):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
     single_case_mock = mocker.patch(
         "competitive_verifier.oj.oj_test.single_case",
         return_value=make_result(
@@ -1255,15 +1489,94 @@ class TestMeasureCommand:
             17,
         )
 
+    @pytest.mark.parametrize(
+        ("returncode", "deadline", "error"),
+        [
+            pytest.param(0, 1.0, VerificationTimeoutError, id="expired"),
+            pytest.param(0, 2.0, CaseExecutionError, id="in-time"),
+            pytest.param(17, 1.0, CaseExecutionError, id="failed-process"),
+        ],
+    )
+    def test_invalid_utf8_at_deadline(
+        self,
+        mocker: MockerFixture,
+        returncode: int,
+        deadline: float,
+        error: type[Exception],
+    ):
+        clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+        clock.perf_counter.return_value = 0.0
+        mocker.patch(
+            f"{OJ_TEST_MODULE}.run_process",
+            return_value=ProcessResult(returncode, 0.1, stdout=b"\xff"),
+        )
+
+        def decode(data: bytes, encoding: str) -> str:
+            clock.perf_counter.return_value = 1.0
+            return data.decode(encoding)
+
+        decoder = mocker.patch(f"{OJ_TEST_MODULE}.decode_output", side_effect=decode)
+        with pytest.raises(error):
+            measure_command([sys.executable], deadline=deadline)
+        decoder.assert_called_once_with(b"\xff", "utf-8")
+
     @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal exit codes")
     def test_signal_returncode(self):
         program = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
         measured = measure_command([sys.executable, "-c", program], timeout=10)
         assert (measured.answer, measured.returncode) == ("", -signal.SIGTERM)
 
+    def test_posix_output_after_delayed_cleanup(self, mocker: MockerFixture):
+        if sys.platform == "win32":
+            pytest.skip("requires POSIX pipes")
+
+        def wait_for_exit(proc: subprocess.Popen[bytes]) -> subprocess.Popen[bytes]:
+            proc.wait(timeout=5)
+            return proc
+
+        # Both pipes still contain the entire output when cleanup starts.
+        mocker.patch.object(subprocess.Popen, "__enter__", wait_for_exit)
+        clock = mocker.patch.object(_posix_run, "time")
+        clock.perf_counter.side_effect = count(step=0.1)
+        program = "import os; os.write(1, b'out'); os.write(2, b'err')"
+        result = _posix_run.run(
+            [sys.executable, "-c", program],
+            env=None,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=None,
+            deadline=float("inf"),
+            cwd=None,
+            begin=0,
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"out", b"err")
+
     def test_failed_exec(self, tmp_path: pathlib.Path):
         with pytest.raises(FileNotFoundError):
             run_command([str(tmp_path / "missing")], env=None, stdin=None, timeout=10)
+
+    @pytest.mark.parametrize(
+        ("deadline", "error"),
+        [
+            pytest.param(0, VerificationTimeoutError, id="before-lookup"),
+            pytest.param(1, VerificationTimeoutError, id="during-lookup"),
+            pytest.param(2, CaseExecutionError, id="missing-in-time"),
+        ],
+    )
+    def test_failed_executable_lookup(
+        self, mocker: MockerFixture, deadline: float, error: type[Exception]
+    ):
+        clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+        clock.perf_counter.return_value = 0
+
+        def missing(command: str) -> None:
+            clock.perf_counter.return_value = 1
+
+        lookup = mocker.patch("shutil.which", side_effect=missing)
+        with pytest.raises(error):
+            measure_command("missing", deadline=deadline)
+        assert lookup.called == (deadline > 0)
 
     def test_linux_fallback_only_before_launch(
         self,
@@ -1547,6 +1860,51 @@ class MockCasesProblem(SystemTestCaseProvider):
         return self.cases
 
 
+@pytest.mark.usefixtures("mock_perf_counter")
+@pytest.mark.parametrize("first_status", list(JudgeStatus))
+@pytest.mark.parametrize("during_case", [False, True], ids=["between", "during"])
+def test_timeout_after_completed_cases(
+    mocker: MockerFixture, first_status: JudgeStatus, during_case: bool
+):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
+    cases = [
+        SystemTestCaseFile(name, pathlib.Path(), pathlib.Path())
+        for name in ("first", "second", "third")
+    ]
+    run_case = mocker.patch(
+        f"{OJ_TEST_MODULE}.single_case",
+        side_effect=[
+            make_result("first", first_status),
+            make_result("second", JudgeStatus.AC),
+            VerificationTimeoutError,
+        ],
+    )
+
+    def run():
+        return oj.test(
+            problem=MockCasesProblem(cases),
+            command="dummy",
+            env=None,
+            tle=None,
+            mle=None,
+            error=None,
+            deadline=3.5 if during_case else 1.5,
+        )
+
+    if first_status == JudgeStatus.AC:
+        with pytest.raises(VerificationTimeoutError):
+            run()
+    else:
+        result = run()
+        assert result.status == ResultStatus.FAILURE
+        assert result.testcases is not None
+        assert [(case.name, case.status) for case in result.testcases] == [
+            ("first", first_status),
+            ("second", JudgeStatus.AC),
+        ]
+    assert run_case.call_count == (3 if during_case else 2)
+
+
 def test_oj_test_run(mocker: MockerFixture, subtests: pytest.Subtests):
     case_count = 0
 
@@ -1823,9 +2181,73 @@ def test_special_judge(
         str(testtemp / "1/actual.out"),
         str(testtemp / "expected"),
     ]
-    mock_measure.assert_called_once_with(check_cmd)
+    mock_measure.assert_called_once_with(check_cmd, deadline=float("inf"))
     assert caplog.records[0] == LogComparer(
         f"$ {check_cmd!s}",
         10,
     )
     assert caplog.records[1:] == expected_log
+
+
+def test_special_judge_skips_setup_after_deadline(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+):
+    tempdir = mocker.patch("tempfile.TemporaryDirectory", side_effect=OSError)
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            "checker", "", input_path=tmp_path, expected_output_path=None, deadline=0
+        )
+    tempdir.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("size", "write_error"), [(1, False), (1024 * 1024, False), (1024 * 1024, True)]
+)
+def test_special_judge_deadline_while_writing_output(
+    mocker: MockerFixture, tmp_path: pathlib.Path, size: int, write_error: bool
+):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    output = "x" * size
+
+    def write(chunk: str) -> int:
+        clock.perf_counter.return_value = 1.0
+        if write_error:
+            raise OSError("write failed")
+        return len(chunk)
+
+    open_file = mocker.patch.object(pathlib.Path, "open")
+    stream = open_file.return_value.__enter__.return_value
+    stream.write.side_effect = write
+    measure = mocker.patch(f"{OJ_TEST_MODULE}.measure_command")
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            "checker",
+            output,
+            input_path=tmp_path,
+            expected_output_path=None,
+            deadline=1,
+        )
+    stream.write.assert_called_once()
+    if size > 1:
+        assert 0 < len(stream.write.call_args.args[0]) < size
+    measure.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [CaseExecutionError, VerificationTimeoutError])
+def test_special_judge_preserves_checker_launch_error(
+    mocker: MockerFixture, tmp_path: pathlib.Path, error: type[Exception]
+):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+
+    def fail(*args: object, **kwargs: object) -> None:
+        # Logging the already classified error can consume the remaining budget.
+        clock.perf_counter.return_value = 1.0
+        raise error
+
+    mocker.patch(f"{OJ_TEST_MODULE}.measure_command", side_effect=fail)
+    with pytest.raises(error):
+        special_judge(
+            "checker", "", input_path=tmp_path, expected_output_path=None, deadline=1
+        )

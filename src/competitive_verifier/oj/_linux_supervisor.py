@@ -94,30 +94,31 @@ def _poll_leader(proc: subprocess.Popen[bytes]) -> int | None:
             return None
 
 
-def _wait(
+def wait_for_exit(
     proc: subprocess.Popen[bytes],
     control: socket.socket,
     child_exit: socket.socket,
-    timeout: float | None,
+    deadline: float,
 ) -> int | None:
-    deadline = None if timeout is None else time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
         selector.register(control, selectors.EVENT_READ)
         selector.register(child_exit, selectors.EVENT_READ)
-        while (status := _poll_leader(proc)) is None:
-            remaining = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                # epoll stores milliseconds in a signed int.
-                remaining = min(remaining, (2**31 - 1) // 1000)
+        while True:
+            status = _poll_leader(proc)
+            if status is not None:
+                return status
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                # The leader may have exited between the poll and the clock check.
+                return _poll_leader(proc)
+            # epoll stores milliseconds in a signed int.
+            remaining = min(remaining, (2**31 - 1) // 1000)
+            # Even an empty poll can race with the leader's exit. Recheck it above.
             for key, _ in selector.select(remaining):
                 if key.fileobj is control:
                     # The verifier closed the socket and no longer needs this run.
                     return None
                 child_exit.recv(4096)
-    return status
 
 
 def _on_sigchld(_signal: int, _frame: FrameType | None) -> None:
@@ -125,12 +126,23 @@ def _on_sigchld(_signal: int, _frame: FrameType | None) -> None:
     pass
 
 
+def command_time_limit(
+    launched: float, timeout: float | None, deadline: float
+) -> float:
+    # Startup counts against the overall deadline. Only start the command's
+    # timer if there is still time left, even for a negative timeout.
+    if launched >= deadline or timeout is None:
+        return float("inf")
+    return launched + timeout
+
+
 def _run(
     control: socket.socket,
-    command: list[str],
+    command: list[str] | str,
     env: dict[str, str] | None,
     timeout: float | None,
-) -> tuple[int | None, float]:
+    deadline: float,
+) -> tuple[int | None, float, bool]:
     rx, tx = socket.socketpair()
     with rx, tx:
         tx.setblocking(False)
@@ -138,12 +150,36 @@ def _run(
         signal.set_wakeup_fd(tx.fileno(), warn_on_full_buffer=False)
         try:
             started = time.perf_counter()
-            with subprocess.Popen(command, env=env, start_new_session=True) as proc:
+            if started >= deadline:
+                return None, 0.0, True
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    shell=isinstance(command, str),
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError:
+                # Judge startup here, before sending the result to the verifier.
+                failed = time.perf_counter()
+                if failed < deadline:
+                    raise
+                return None, failed - started, True
+            with proc:
                 try:
+                    launched = time.perf_counter()
+                    limit = command_time_limit(launched, timeout, deadline)
+                    end = min(deadline, limit)
                     # Preserve the command's inherited signal mask, but always
                     # receive SIGCHLD in the supervisor itself.
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
-                    status = _wait(proc, control, rx, timeout)
+                    # If the command started with time left, a late first poll
+                    # can still observe a completed command.
+                    status = (
+                        wait_for_exit(proc, control, rx, end)
+                        if launched < end
+                        else None
+                    )
                     elapsed = time.perf_counter() - started
                 finally:
                     proc.kill()
@@ -151,20 +187,20 @@ def _run(
                     _reap_descendants()
         finally:
             signal.set_wakeup_fd(-1)
-    return status, elapsed
+    return status, elapsed, status is None and deadline < limit
 
 
 def _main() -> None:
     with socket.socket(fileno=int(sys.argv[1])) as control:
         try:
             with control.makefile("rb") as reader:
-                command, env, timeout = json.loads(reader.readline())
+                command, env, timeout, deadline = json.loads(reader.readline())
             try:
                 _become_subreaper()
             except (AttributeError, OSError) as error:
                 status = "UNAVAILABLE " + json.dumps(str(error)[:1024])
             else:
-                status = json.dumps(_run(control, command, env, timeout))
+                status = json.dumps(_run(control, command, env, timeout, deadline))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             number = None
             message = str(error)

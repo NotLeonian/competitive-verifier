@@ -1,3 +1,4 @@
+import math
 import os
 import pathlib
 import subprocess
@@ -8,7 +9,7 @@ from typing import Any, NamedTuple
 from unittest.mock import PropertyMock
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 
 from competitive_verifier.models import (
@@ -20,6 +21,8 @@ from competitive_verifier.models import (
     ResultStatus,
     ShellCommand,
     Verification,
+    VerificationTimeoutError,
+    remaining_seconds,
 )
 from competitive_verifier.models.verification import BaseProblemVerification
 from competitive_verifier.oj import LocalProblem, problem_from_url
@@ -70,6 +73,27 @@ def from_url_force(url: str):
 class DataVerificationParams:
     default_tle: float | None = 22
     default_mle: float | None = 128
+
+
+def test_remaining_seconds_rejects_nan_deadline():
+    with pytest.raises(ValueError, match="NaN"):
+        remaining_seconds(math.nan)
+
+
+@pytest.mark.parametrize("value", [math.nan, "NaN"])
+def test_problem_rejects_nan_tle(value: float | str):
+    with pytest.raises(ValidationError, match="NaN"):
+        ProblemVerification.model_validate(
+            {"command": "solve", "problem": "https://example.com", "tle": value}
+        )
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+def test_local_problem_accepts_infinite_tle(value: float):
+    problem = LocalProblemVerification(
+        command="solve", input=pathlib.Path("cases"), tle=value
+    )
+    assert problem.tle == value
 
 
 test_command_union_json_params: list[tuple[Verification, str, str]] = [
@@ -187,6 +211,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -200,6 +225,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -213,6 +239,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -226,6 +253,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -241,6 +269,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -256,6 +285,7 @@ test_run_params: list[tuple[Verification, tuple[str | list[str]], dict[str, Any]
             "env": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
 ]
@@ -291,6 +321,7 @@ test_run_with_env_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
         {"TOKEN": "DUMMY"},
     ),
@@ -306,6 +337,7 @@ test_run_with_env_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
         {"TOKEN": "DUMMY"},
     ),
@@ -490,6 +522,7 @@ test_run_compile_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -510,6 +543,7 @@ test_run_compile_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -529,6 +563,7 @@ test_run_compile_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -548,6 +583,7 @@ test_run_compile_params: list[
             "cwd": None,
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -570,6 +606,7 @@ test_run_compile_params: list[
             "cwd": pathlib.Path("~/foo"),
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
     (
@@ -592,6 +629,7 @@ test_run_compile_params: list[
             "cwd": pathlib.Path("~/foo"),
             "capture_output": False,
             "encoding": sys.stdout.encoding,
+            "timeout": None,
         },
     ),
 ]
@@ -670,6 +708,7 @@ class TestCommandVerification:
             check=False,
             cwd=None,
             encoding="utf-8",
+            timeout=None,
             env=None,
             shell=True,
             text=True,
@@ -687,6 +726,7 @@ class TestCommandVerification:
             check=False,
             cwd=None,
             encoding="utf-8",
+            timeout=None,
             env=None,
             shell=False,
             text=True,
@@ -712,6 +752,7 @@ class TestCommandVerification:
             check=False,
             cwd=None,
             encoding="utf-8",
+            timeout=None,
             env=None,
             shell=True,
             text=True,
@@ -725,6 +766,7 @@ class TestCommandVerification:
             check=False,
             cwd=pathlib.Path("/root"),
             encoding="utf-8",
+            timeout=None,
             env={"DEFAULT": "dd", "MOCK": "mocker"},
             shell=True,
             text=True,
@@ -755,6 +797,7 @@ class TestCommandVerification:
             check=False,
             cwd=None,
             encoding="utf-8",
+            timeout=None,
             env=None,
             shell=True,
             text=True,
@@ -770,10 +813,48 @@ class TestCommandVerification:
             check=False,
             cwd=pathlib.Path("/root"),
             encoding="utf-8",
+            timeout=None,
             env={"DEFAULT": "dd", "MOCK": "mocker"},
             shell=True,
             text=True,
         )
+
+
+@pytest.mark.parametrize("operation", ["run", "compile", "local-compile"])
+@pytest.mark.parametrize(
+    ("deadline", "error"),
+    [
+        pytest.param(0, VerificationTimeoutError, id="before-mkdir"),
+        pytest.param(1, VerificationTimeoutError, id="during-mkdir"),
+        pytest.param(2, PermissionError, id="in-time"),
+    ],
+)
+def test_tempdir_deadline(
+    mocker: MockerFixture, operation: str, deadline: float, error: type[Exception]
+):
+    tempdir = pathlib.Path("work")
+    command = CommandVerification(command="run", compile="build", tempdir=tempdir)
+    run = command.run if operation == "run" else command.run_compile_command
+    if operation == "local-compile":
+        run = LocalProblemVerification(
+            command="run", input=pathlib.Path("cases"), tempdir=tempdir
+        ).run_compile_command
+    clock = mocker.patch("competitive_verifier.models.verification.time")
+    clock.perf_counter.return_value = 0
+    failure = PermissionError("mkdir failed")
+
+    def fail_mkdir(*, parents: bool, exist_ok: bool) -> None:
+        clock.perf_counter.return_value = 1
+        raise failure
+
+    mkdir = mocker.patch.object(pathlib.Path, "mkdir", side_effect=fail_mkdir)
+    execute = mocker.patch.object(ShellCommand, "exec_command")
+    with pytest.raises(error) as exc:
+        run(deadline=deadline)
+    assert mkdir.called == (deadline > 0)
+    if error is PermissionError:
+        assert exc.value is failure
+    execute.assert_not_called()
 
 
 def test_problem_verification_invalid_url():
