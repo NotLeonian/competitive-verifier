@@ -98,8 +98,10 @@ else:
                             timeout=0.05
                         )
                     except subprocess.TimeoutExpired as partial:
-                        timeout_error.output = partial.output
-                        timeout_error.stderr = partial.stderr
+                        if proc.stdout is not None:
+                            timeout_error.output = partial.output or b""
+                        if proc.stderr is not None:
+                            timeout_error.stderr = partial.stderr or b""
 
 
 def _start_command_timer(
@@ -149,6 +151,7 @@ def run_process(
     if begin >= deadline:
         return ProcessResult(None, 0.0, deadline_expired=True)
     limit = math.inf
+    leader_status = None
     try:
         with _popen_command(
             command,
@@ -160,15 +163,29 @@ def run_process(
         ) as proc:
             limit = _start_command_timer(command, timeout=timeout, deadline=deadline)
             end = min(deadline, limit)
-            output, errors = proc.communicate(timeout=remaining_seconds(end))
+            # Inherited pipes can outlive the leader. Poll it regularly while
+            # draining them and keep all waits within signed 32-bit milliseconds.
+            max_wait = 0.1 if proc.stdout or proc.stderr else (2**31 - 1) // 1000
+            while True:
+                remaining = remaining_seconds(end)
+                wait = max_wait if remaining is None else min(remaining, max_wait)
+                try:
+                    output, errors = proc.communicate(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    leader_status = proc.poll()
+                    if leader_status is not None or remaining_seconds(end) == 0:
+                        # Let the context manager stop descendants and drain
+                        # remaining output, preserving the status from before cleanup.
+                        raise
             finished = time.perf_counter()
     except subprocess.TimeoutExpired as error:
         return ProcessResult(
-            None,
+            leader_status,
             time.perf_counter() - begin,
             error.output,
             error.stderr,
-            deadline_expired=deadline < limit,
+            deadline_expired=leader_status is None and deadline < limit,
         )
     # A timed wait may observe a completed process on a late poll.
     return ProcessResult(proc.returncode, finished - begin, output, errors)
@@ -458,6 +475,20 @@ def compare_answer(
     return True
 
 
+def _write_actual_output(path: pathlib.Path, output: str, deadline: float) -> None:
+    if deadline == math.inf:
+        path.write_text(output)
+        return
+
+    _check_deadline(deadline)
+    chunk_size = 64 * 1024
+    with path.open("w") as stream:
+        for start in range(0, len(output), chunk_size):
+            _check_deadline(deadline)
+            stream.write(output[start : start + chunk_size])
+    _check_deadline(deadline)
+
+
 def special_judge(
     judge_command: str,
     output: str,
@@ -466,23 +497,25 @@ def special_judge(
     expected_output_path: pathlib.Path | None,
     deadline: float = float("inf"),
 ) -> bool:
-    with tempfile.TemporaryDirectory() as tempdir:
-        actual_output_path = pathlib.Path(tempdir) / "actual.out"
-        actual_output_path.write_text(output)
+    _check_deadline(deadline)
+    try:
+        with tempfile.TemporaryDirectory() as tempdir:
+            actual_output_path = pathlib.Path(tempdir) / "actual.out"
+            _write_actual_output(actual_output_path, output, deadline)
 
-        command = [
-            *shlex.split(judge_command),
-            str(input_path.resolve()),
-            str(actual_output_path.resolve()),
-            str(
-                expected_output_path.resolve()
-                if expected_output_path is not None
-                else ""
-            ),
-        ]
+            command = [
+                *shlex.split(judge_command),
+                str(input_path.resolve()),
+                str(actual_output_path.resolve()),
+                str(expected_output_path.resolve()) if expected_output_path else "",
+            ]
 
-        logger.debug("$ %s", command)
-        info = measure_command(command, deadline=deadline)
+            logger.debug("$ %s", command)
+            _check_deadline(deadline)
+            info = measure_command(command, deadline=deadline)
+    except (OSError, ValueError, CaseExecutionError):
+        _check_deadline(deadline)
+        raise
     logger.debug("judge's output: %s", Printer(info.answer or ""))
     return info.returncode == 0
 

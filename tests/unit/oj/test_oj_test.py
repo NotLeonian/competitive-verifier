@@ -28,6 +28,7 @@ from competitive_verifier.models import (
     TestCaseProvider as SystemTestCaseProvider,
 )
 from competitive_verifier.oj.oj_test import (
+    CaseExecutionError,
     OjExecInfo,
     OjTestArguments,
     OjTestcaseResult,
@@ -1994,3 +1995,65 @@ def test_special_judge(
         10,
     )
     assert caplog.records[1:] == expected_log
+
+
+def test_special_judge_skips_setup_after_deadline(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+):
+    tempdir = mocker.patch("tempfile.TemporaryDirectory", side_effect=OSError)
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            "checker", "", input_path=tmp_path, expected_output_path=None, deadline=0
+        )
+    tempdir.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("size", "write_error"), [(1, False), (1024 * 1024, False), (1024 * 1024, True)]
+)
+def test_special_judge_deadline_while_writing_output(
+    mocker: MockerFixture, tmp_path: pathlib.Path, size: int, write_error: bool
+):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    output = "x" * size
+
+    def write(chunk: str) -> int:
+        clock.perf_counter.return_value = 1.0
+        if write_error:
+            raise OSError("write failed")
+        return len(chunk)
+
+    open_file = mocker.patch.object(pathlib.Path, "open")
+    stream = open_file.return_value.__enter__.return_value
+    stream.write.side_effect = write
+    measure = mocker.patch(f"{OJ_TEST_MODULE}.measure_command")
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            "checker",
+            output,
+            input_path=tmp_path,
+            expected_output_path=None,
+            deadline=1,
+        )
+    stream.write.assert_called_once()
+    if size > 1:
+        assert 0 < len(stream.write.call_args.args[0]) < size
+    measure.assert_not_called()
+
+
+def test_special_judge_deadline_during_checker_launch(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+
+    def fail(*args: object, **kwargs: object) -> None:
+        clock.perf_counter.return_value = 1.0
+        raise CaseExecutionError
+
+    mocker.patch(f"{OJ_TEST_MODULE}.measure_command", side_effect=fail)
+    with pytest.raises(VerificationTimeoutError):
+        special_judge(
+            "checker", "", input_path=tmp_path, expected_output_path=None, deadline=1
+        )

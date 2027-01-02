@@ -35,7 +35,9 @@ The examples below assume that the `setup` step has installed this fork, as in t
 - Give each job a `split-index` from `0` to `split-size - 1`. The example uses `matrix.index` for this.
 - Set `timeout` to the overall time limit for `verify` in seconds. On the command line, use `verify --timeout 1800` for the example above or `--timeout 0` to disable the overall limit.
 
-If the overall limit expires during compilation, testing, or output checking, `verify` stops the running command and records the verification as `skipped`. If the solution reaches the per-case time limit first, the verdict for that case is `TLE`.
+If the overall limit expires during compilation, testing, or output checking, `verify` stops any running command. If a test case in the same verification has already received a verdict of `WA`, `RE`, `MLE`, or `TLE`, `verify` keeps the results of all completed cases and records the verification as `failure`. Otherwise, it records the verification as `skipped`.
+
+If the solution reaches the per-case time limit first, the verdict for that case is `TLE`.
 
 To avoid concurrent downloads from Aizu Online Judge (including AOJ Arena) and yukicoder, the job with `split-index` set to `0` runs every file that tests a problem from either service. The verifier distributes the remaining files to balance the number of files per job.
 

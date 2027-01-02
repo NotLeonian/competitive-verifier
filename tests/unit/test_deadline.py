@@ -133,15 +133,73 @@ def test_captured_timeout_preserves_partial_bytes():
 
 
 @pytest.fixture
-def posix_fallback(mocker: MockerFixture):
-    if sys.platform == "win32":
-        pytest.skip("requires POSIX process groups")
+def without_linux_supervisor(mocker: MockerFixture):
     if sys.platform == "linux":
         mocker.patch.object(
             _linux_run,
             "run",
             side_effect=_linux_run.SubreaperUnavailableError("test fallback"),
         )
+
+
+@pytest.fixture
+def posix_fallback(without_linux_supervisor: None):
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX process groups")
+
+
+@pytest.fixture
+def failing_command_with_descendant(without_linux_supervisor: None) -> list[str]:
+    program = (
+        "import os, subprocess, sys; "
+        f"child = subprocess.Popen({SLEEP!r}, stdout=sys.stdout, stderr=sys.stderr); "
+        "os.write(1, b'out'); os.write(2, b'err'); os._exit(17)"
+    )
+    return [sys.executable, "-c", program]
+
+
+def test_leader_exit_with_descendant_holding_captured_pipes(
+    failing_command_with_descendant: list[str],
+):
+    started = time.perf_counter()
+    result = exec_command(
+        failing_command_with_descendant, capture_output=True, timeout=5
+    )
+    assert time.perf_counter() - started < 3
+    assert result.returncode == 17
+    assert (result.stdout, result.stderr) == (b"out", b"err")
+
+
+def test_descendant_holding_stdout_preserves_re(
+    failing_command_with_descendant: list[str], case_file: pathlib.Path
+):
+    args = OjTestArguments(
+        command=failing_command_with_descendant,
+        problem=Provider(),
+        tle=None,
+        mle=None,
+        error=None,
+        deadline=time.perf_counter() + 5,
+    )
+    result = single_case("case", case_file, case_file, args=args)
+    assert (result.status, result.exitcode, result.answer) == (
+        JudgeStatus.RE,
+        17,
+        "out",
+    )
+
+
+@pytest.mark.usefixtures("without_linux_supervisor")
+@pytest.mark.parametrize("capture_output", [False, True])
+def test_command_with_large_finite_timeout(capture_output: bool):
+    command = [sys.executable, "-c", "import os; os.write(1, b'out')"]
+    result = exec_command(
+        command,
+        capture_output=capture_output,
+        deadline=time.perf_counter() + 10_000_000,
+    )
+    assert result.returncode == 0
+    assert result.stdout == (b"out" if capture_output else None)
 
 
 @pytest.mark.usefixtures("posix_fallback")
