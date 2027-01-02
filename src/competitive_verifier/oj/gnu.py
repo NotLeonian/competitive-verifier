@@ -71,12 +71,20 @@ class GnuTimeWrapper(contextlib.AbstractContextManager["GnuTimeRunner"]):
 
     def __init__(self, *, enabled: bool = True, deadline: float = math.inf) -> None:
         super().__init__()
+        self._deadline = deadline
         self._gnu_time = time_command(deadline=deadline) if enabled else None
         self._runner = _GnuTimeRunnerDummy()
 
     def __enter__(self):
         if self._gnu_time:
-            tmpdir = tempfile.TemporaryDirectory()
+            if remaining_seconds(self._deadline) == 0:
+                raise VerificationTimeoutError
+            try:
+                tmpdir = tempfile.TemporaryDirectory()
+            except OSError as exc:
+                if remaining_seconds(self._deadline) == 0:
+                    raise VerificationTimeoutError from exc
+                raise
             self._runner = _GnuTimeRunnerImpl(
                 gnu_time=self._gnu_time,
                 tmpdir=tmpdir,

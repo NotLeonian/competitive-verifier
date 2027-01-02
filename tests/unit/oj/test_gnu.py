@@ -9,8 +9,12 @@ from unittest import mock
 import pytest
 from pytest_mock import MockerFixture
 
-from competitive_verifier.models import VerificationTimeoutError
-from competitive_verifier.oj import gnu, oj_test
+from competitive_verifier.models import (
+    JudgeStatus,
+    ResultStatus,
+    VerificationTimeoutError,
+)
+from competitive_verifier.oj import LocalProblem, gnu, oj_test
 
 
 @pytest.fixture(autouse=True)
@@ -175,6 +179,72 @@ def test_gnu_wrapper_not_found(mocker: MockerFixture):
         cmd = gw.get_command(["foo", "bar"])
         assert cmd == ["foo", "bar"]
         assert gw.get_memory() is None
+
+
+@pytest.mark.parametrize(
+    ("deadline", "error"),
+    [
+        pytest.param(0, VerificationTimeoutError, id="before-creation"),
+        pytest.param(1, VerificationTimeoutError, id="during-creation"),
+        pytest.param(2, PermissionError, id="in-time"),
+    ],
+)
+def test_cached_time_report_directory_failure(
+    mocker: MockerFixture, deadline: float, error: type[Exception]
+):
+    mocker.patch.object(gnu, "os").name = "posix"
+    probe = mocker.patch.object(gnu, "check_gnu_time", return_value=True)
+    assert gnu.time_command() == "time"
+    clock = mocker.patch("time.perf_counter", return_value=0)
+    failure = PermissionError("cannot create report directory")
+
+    def fail() -> None:
+        clock.return_value = 1
+        raise failure
+
+    create = mocker.patch("tempfile.TemporaryDirectory", side_effect=fail)
+    with pytest.raises(error) as exc:
+        oj_test.measure_command("solution", gnu_time=True, deadline=deadline)
+    assert create.called == (deadline > 0)
+    if error is PermissionError:
+        assert exc.value is failure
+    probe.assert_called_once()
+
+
+def test_report_directory_timeout_preserves_failure(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+):
+    for name in ("first", "last"):
+        (tmp_path / f"{name}.in").touch()
+        (tmp_path / f"{name}.out").touch()
+    mocker.patch.object(gnu, "os").name = "posix"
+    probe = mocker.patch.object(gnu, "check_gnu_time", return_value=True)
+    clock = mocker.patch("time.perf_counter", return_value=0)
+    mocker.patch.object(oj_test, "_run_timed_command", return_value=("x", 0, 0.1))
+
+    def directories():
+        directory = mocker.Mock()
+        directory.name = str(tmp_path)
+        yield directory
+        clock.return_value = 1
+        raise OSError
+
+    mocker.patch("tempfile.TemporaryDirectory", side_effect=directories())
+    result = oj_test.main(
+        problem=LocalProblem(tmp_path),
+        command=[sys.executable],
+        env=None,
+        tle=None,
+        mle=None,
+        error=None,
+        deadline=1,
+    )
+    probe.assert_called_once()
+    assert result.status == ResultStatus.FAILURE
+    assert result.testcases is not None
+    assert [(case.name, case.status) for case in result.testcases] == [
+        ("first", JudgeStatus.WA)
+    ]
 
 
 def test_gnu_wrapper(testtemp: pathlib.Path, mocker: MockerFixture):

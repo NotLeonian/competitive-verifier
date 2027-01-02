@@ -342,6 +342,44 @@ def windows_process(mocker: MockerFixture) -> tuple[MockType, MockType]:
     return proc, kernel
 
 
+@pytest.mark.parametrize("stage", ["AssignProcessToJobObject", "ResumeThread"])
+@pytest.mark.parametrize("expired", [False, True], ids=["in-time", "expired"])
+def test_windows_launch_failure_before_slow_cleanup(
+    mocker: MockerFixture,
+    windows_process: tuple[MockType, MockType],
+    stage: str,
+    expired: bool,
+):
+    proc, kernel = windows_process
+    deadline = time.perf_counter() + 5
+    clock = mocker.patch.object(_windows_job, "time")
+    clock.perf_counter.return_value = deadline - 1
+    failure = PermissionError("launch failed")
+
+    def fail(*args: object) -> Never:
+        if expired:
+            clock.perf_counter.return_value = deadline
+        raise failure
+
+    def slow_cleanup(*args: object) -> bool:
+        clock.perf_counter.return_value = deadline + 1
+        return True
+
+    getattr(kernel, stage).side_effect = fail
+    cleanup = (
+        proc.kill if stage == "AssignProcessToJobObject" else kernel.TerminateJobObject
+    )
+    cleanup.side_effect = slow_cleanup
+    with pytest.raises(
+        subprocess.TimeoutExpired if expired else PermissionError
+    ) as exc:
+        exec_command(PASS, deadline=deadline)
+    if not expired:
+        assert exc.value is failure
+    cleanup.assert_called_once()
+    proc.wait.assert_not_called()
+
+
 @pytest.mark.parametrize("stage", ["AssignProcessToJobObject", "OpenThread"])
 def test_windows_deadline_before_resume(
     mocker: MockerFixture, windows_process: tuple[MockType, MockType], stage: str
