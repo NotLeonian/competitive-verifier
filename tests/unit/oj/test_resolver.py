@@ -13,6 +13,11 @@ from competitive_verifier.models import (
     VerificationInput,
 )
 from competitive_verifier.oj.languages import VerificationConfig
+from competitive_verifier.oj.languages.cplusplus import (
+    CPlusPlusLanguage,
+    OjVerifyCPlusPlusConfig,
+    OjVerifyCPlusPlusConfigEnv,
+)
 from competitive_verifier.oj.languages.python import PythonLanguageEnvironment
 from competitive_verifier.oj.languages.rust import RustLanguageEnvironment
 from competitive_verifier.oj.resolver import OjResolver
@@ -100,6 +105,36 @@ def test_resolved_commands_survive_checkout_relocation(
     if extension in {"py", "custom"}:
         assert verification.run_compile_command()
         assert verification.run() == ResultStatus.SUCCESS
+
+
+def test_cpp_macros_cached_per_environment(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+):
+    source = tmp_path / "check.cpp"
+    source.touch()
+    environments = [("g++", "-O2"), ("g++", "-O3"), ("clang++", "-O2")]
+    config = OjVerifyCPlusPlusConfig(
+        environments=[
+            OjVerifyCPlusPlusConfigEnv(CXX=cxx, CXXFLAGS=[flag])
+            for cxx, flag in environments
+        ]
+    )
+    language = CPlusPlusLanguage(config=config)
+    run = mocker.patch(
+        "competitive_verifier.oj.languages.cplusplus.command_stdout",
+        return_value="#define STANDALONE\n",
+    )
+
+    assert "STANDALONE" in language.list_attributes(source, basedir=tmp_path)
+    assert len(language.list_environments(source, basedir=tmp_path)) == len(
+        environments
+    )
+    assert run.call_args_list == [
+        mocker.call(
+            [cxx, flag, "-I", str(tmp_path), "-dM", "-E", str(source.resolve())]
+        )
+        for cxx, flag in environments
+    ]
 
 
 def test_python_commands_preserve_configured_pythonpath(

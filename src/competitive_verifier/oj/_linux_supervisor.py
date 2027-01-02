@@ -127,7 +127,7 @@ def _on_sigchld(_signal: int, _frame: FrameType | None) -> None:
 
 def _run(
     control: socket.socket,
-    command: list[str],
+    command: list[str] | str,
     env: dict[str, str] | None,
     timeout: float | None,
 ) -> tuple[int | None, float]:
@@ -138,7 +138,9 @@ def _run(
         signal.set_wakeup_fd(tx.fileno(), warn_on_full_buffer=False)
         try:
             started = time.perf_counter()
-            with subprocess.Popen(command, env=env, start_new_session=True) as proc:
+            with subprocess.Popen(
+                command, shell=isinstance(command, str), env=env, start_new_session=True
+            ) as proc:
                 try:
                     # Preserve the command's inherited signal mask, but always
                     # receive SIGCHLD in the supervisor itself.

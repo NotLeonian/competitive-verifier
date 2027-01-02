@@ -92,20 +92,24 @@ def _resume_primary_thread(pid: int) -> None:
 
 @contextmanager
 def popen(
-    command: list[str],
+    command: list[str] | str,
     *,
     env: dict[str, str] | None,
+    cwd: str | None,
     stdin: BinaryIO | int | None,
-    stderr: TextIO,
+    stdout: int | None,
+    stderr: TextIO | None,
 ) -> Generator[subprocess.Popen[str], None, None]:
     """Start a command in its own Job Object and terminate the job on exit."""
     with (
         _handle(_kernel32.CreateJobObjectW(None, None)) as job,
         subprocess.Popen(
             command,
+            shell=isinstance(command, str),
             env=env,
+            cwd=cwd,
             stdin=stdin,
-            stdout=subprocess.PIPE,
+            stdout=stdout,
             stderr=stderr,
             encoding="utf-8",
             creationflags=CREATE_SUSPENDED,

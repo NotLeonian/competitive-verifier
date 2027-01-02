@@ -440,7 +440,7 @@ class BaseVerifier(InputContainer):
         Returns:
             tuple[ResultStatus, Optional[str]]: (Result, error_message)
         """
-        if not verification.run_compile_command():
+        if not verification.run_compile_command(deadline=deadline):
             return ResultStatus.FAILURE, "Failed to compile"
 
         _check_deadline(time.perf_counter(), deadline)

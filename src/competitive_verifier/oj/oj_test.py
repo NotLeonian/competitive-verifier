@@ -24,6 +24,7 @@ from competitive_verifier.models import (
     TestcaseResult,
     VerificationResult,
     VerificationTimeoutError,
+    remaining_seconds,
 )
 
 from . import gnu
@@ -57,17 +58,21 @@ else:
 
     @contextlib.contextmanager
     def _popen_command(
-        command: list[str],
+        command: list[str] | str,
         *,
         env: dict[str, str] | None,
+        cwd: str | None,
         stdin: BinaryIO | int | None,
-        stderr: TextIO,
+        stdout: int | None,
+        stderr: TextIO | None,
     ) -> Generator[subprocess.Popen[str], None, None]:
         with subprocess.Popen(
             command,
+            shell=isinstance(command, str),
             env=env,
+            cwd=cwd,
             stdin=stdin,
-            stdout=subprocess.PIPE,
+            stdout=stdout,
             stderr=stderr,
             encoding="utf-8",
             start_new_session=True,
@@ -82,15 +87,24 @@ else:
 
 
 def _run_timed_command(
-    command: list[str],
+    command: list[str] | str,
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
     timeout: float | None,
+    cwd: str | None = None,
+    capture_stdout: bool = True,
 ) -> tuple[str, int, float] | tuple[None, None, float]:
     if sys.platform == "linux":
         try:
-            return _linux_run.run(command, env=env, stdin=stdin, timeout=timeout)
+            return _linux_run.run(
+                command,
+                env=env,
+                stdin=stdin,
+                timeout=timeout,
+                cwd=cwd,
+                capture_stdout=capture_stdout,
+            )
         except _linux_run.SubreaperUnavailableError as error:
             logger.warning(
                 "Only the original process group can be cleaned up because Linux "
@@ -99,22 +113,38 @@ def _run_timed_command(
             )
     begin = time.perf_counter()
     try:
-        with _popen_command(command, env=env, stdin=stdin, stderr=sys.stderr) as proc:
+        with _popen_command(
+            command,
+            env=env,
+            cwd=cwd,
+            stdin=stdin,
+            stdout=subprocess.PIPE if capture_stdout else None,
+            stderr=sys.stderr if capture_stdout else None,
+        ) as proc:
             stdout, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, None, time.perf_counter() - begin
-    return stdout, proc.returncode, time.perf_counter() - begin
+    return stdout or "", proc.returncode, time.perf_counter() - begin
 
 
 def run_command(
-    command: list[str],
+    command: list[str] | str,
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
     timeout: float | None,
+    cwd: str | None = None,
+    capture_stdout: bool = True,
 ) -> tuple[str, int] | tuple[None, None]:
     """Run `command` and return (stdout, returncode)."""
-    return _run_timed_command(command, env=env, stdin=stdin, timeout=timeout)[:2]
+    return _run_timed_command(
+        command,
+        env=env,
+        stdin=stdin,
+        timeout=timeout,
+        cwd=cwd,
+        capture_stdout=capture_stdout,
+    )[:2]
 
 
 def measure_command(
@@ -320,6 +350,7 @@ def special_judge(
     *,
     input_path: pathlib.Path,
     expected_output_path: pathlib.Path | None,
+    deadline: float = float("inf"),
 ) -> bool:
     with tempfile.TemporaryDirectory() as tempdir:
         actual_output_path = pathlib.Path(tempdir) / "actual.out"
@@ -337,7 +368,10 @@ def special_judge(
         ]
 
         logger.debug("$ %s", command)
-        info = measure_command(command)
+        timeout = remaining_seconds(deadline)
+        info = measure_command(command, timeout=timeout)
+    if timeout is not None and info.returncode is None:
+        raise VerificationTimeoutError
     logger.debug("judge's output: %s", Printer(info.answer or ""))
     return info.returncode == 0
 
@@ -370,33 +404,44 @@ def single_case(
     try:
         logger.info("%s: start", test_name)
 
+        # The deadline of the whole verification may come before TLE.
+        remaining = remaining_seconds(args.deadline)
+        until_deadline = remaining is not None and (
+            args.tle is None or remaining < args.tle
+        )
+
         # run the binary
         with test_input_path.open("rb") as input_file:
             info = measure_command(
                 args.command,
                 env=args.env,
                 stdin=input_file,
-                timeout=args.tle,
+                timeout=remaining if until_deadline else args.tle,
                 gnu_time=True,
             )
-            answer = info.answer or ""
-            elapsed: float = info.elapsed
-            memory: float | None = info.memory
 
-        match_result = (
-            special_judge(
-                str(args.problem.checker),
+        answer = info.answer or ""
+        if info.returncode is None:
+            if until_deadline:
+                raise VerificationTimeoutError
+            # A checker timeout must not turn a TLE into a skipped verification.
+            match_result = None
+        elif checker := args.problem.checker:
+            match_result = special_judge(
+                str(checker),
                 answer,
                 input_path=test_input_path,
                 expected_output_path=test_output_path,
+                deadline=args.deadline,
             )
-            if args.problem.checker
-            else compare_answer(answer, test_output_path.read_text(), error=args.error)
-        )
+        else:
+            match_result = compare_answer(
+                answer, test_output_path.read_text(), error=args.error
+            )
 
         status = determine_status(
             exitcode=info.returncode,
-            memory=memory,
+            memory=info.memory,
             mle=args.mle,
             match_result=match_result,
         )
@@ -408,8 +453,8 @@ def single_case(
             answer=answer,
             status=status,
             exitcode=info.returncode,
-            elapsed=elapsed,
-            memory=memory,
+            elapsed=info.elapsed,
+            memory=info.memory,
         )
     except CaseExecutionError:
         logger.exception(

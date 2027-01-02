@@ -1,8 +1,10 @@
+import functools
 import os
 import pathlib
 import platform
 import shlex
 import shutil
+from collections.abc import Mapping
 from logging import getLogger
 from typing import Any
 
@@ -92,9 +94,10 @@ def _cplusplus_list_depending_files(
     return [pathlib.Path(path).resolve() for path in makefile_rule[1:]]
 
 
+@functools.cache
 def _cplusplus_list_defined_macros(
-    path: pathlib.Path, *, cxx: pathlib.Path, cxx_flags: list[str]
-) -> dict[str, str]:
+    path: pathlib.Path, *, cxx: pathlib.Path, cxx_flags: tuple[str, ...]
+) -> Mapping[str, str]:
     command = [str(cxx), *cxx_flags, "-dM", "-E", str(path)]
     data = command_stdout(command)
     define: dict[str, str] = {}
@@ -195,7 +198,7 @@ class CPlusPlusLanguage(Language):
                 macros = _cplusplus_list_defined_macros(
                     path.resolve(),
                     cxx=env.cxx,
-                    cxx_flags=[*env.cxx_flags, "-I", str(basedir)],
+                    cxx_flags=(*env.cxx_flags, "-I", str(basedir)),
                 )
 
                 # convert macros to attributes

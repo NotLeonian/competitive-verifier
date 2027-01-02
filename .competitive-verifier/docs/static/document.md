@@ -33,7 +33,9 @@ The examples below assume that the `setup` step has installed this fork, as in t
 - By default, `verify` checks the timestamps of the file and its dependencies to decide whether to rerun tests. Set `hash` to `true` to compare a hash of their contents and the verification settings. Both modes also compare test data hashes against the previous result and cached test data when those hashes are available.
 - Set `split-size` to the number of jobs sharing the work.
 - Give each job a `split-index` from `0` to `split-size - 1`. The example uses `matrix.index` for this.
-- Set `timeout` to the time limit for `verify` in seconds.
+- Set `timeout` to the overall time limit for `verify` in seconds. On the command line, use `verify --timeout 1800` for the example above or `--timeout 0` to disable the overall limit.
+
+If the overall limit expires during compilation, testing, or output checking, `verify` stops the running command and records the verification as `skipped`. If the solution reaches the per-case time limit first, the verdict for that case is `TLE`.
 
 To avoid concurrent downloads from Aizu Online Judge (including AOJ Arena) and yukicoder, the job with `split-index` set to `0` runs every file that tests a problem from either service. The verifier distributes the remaining files to balance the number of files per job.
 
@@ -59,7 +61,7 @@ Other judging platforms do not currently publish the test cases in usable forms,
 | `PROBLEM` | specify the URL of the problem to submit | |
 | `LOCALCASE` | specify the path of the test cases | |
 | `ERROR` | specify the absolute or relative error to be considered as correct | |
-| `TLE` | specify the TLE time in seconds | |
+| `TLE` | specify how many seconds the solution can run per test case | |
 | `STANDALONE` | specify in the unit test file executed by the main function | |
 | `UNITTEST` | specify the environment variable which represents unit test status  | |
 | `TITLE` | specify the title of source  | |

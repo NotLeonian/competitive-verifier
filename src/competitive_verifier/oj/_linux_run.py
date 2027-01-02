@@ -11,11 +11,13 @@ class SubreaperUnavailableError(RuntimeError):
 
 
 def run(
-    command: list[str],
+    command: list[str] | str,
     *,
     env: dict[str, str] | None,
     stdin: BinaryIO | int | None,
     timeout: float | None,
+    cwd: str | None = None,
+    capture_stdout: bool = True,
 ) -> tuple[str, int, float] | tuple[None, None, float]:
     supervisor = pathlib.Path(__file__).with_name("_linux_supervisor.py")
     control, child = socket.socketpair()
@@ -24,9 +26,10 @@ def run(
         child,
         subprocess.Popen(
             [sys.executable, "-I", "-S", str(supervisor), str(child.fileno())],
+            cwd=cwd,
             stdin=stdin,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stdout=subprocess.PIPE if capture_stdout else None,
+            stderr=sys.stderr if capture_stdout else None,
             pass_fds=(child.fileno(),),
             start_new_session=True,
         ) as process,
@@ -61,5 +64,5 @@ def run(
         return None, None, elapsed
     # Match Popen's UTF-8 text mode, but discard partial output on timeout
     # before decoding: the last multibyte character might be incomplete.
-    answer = stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    answer = (stdout or b"").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     return answer, returncode, elapsed
