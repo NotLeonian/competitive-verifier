@@ -235,22 +235,28 @@ def test_command_with_large_finite_timeout(capture_output: bool):
 
 @pytest.mark.usefixtures("posix_fallback")
 def test_timeout_precedes_assembling_captured_output(mocker: MockerFixture):
-    communicate = subprocess.Popen[bytes].communicate
+    processes = mocker.spy(subprocess, "Popen")
+    parent, child = socket.socketpair()
 
-    def slow_timeout(
-        proc: subprocess.Popen[bytes], *, timeout: float
-    ) -> tuple[bytes | None, bytes | None]:
-        try:
-            return communicate(proc, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # Model a child exiting while communicate joins its buffered output
-            # to build the exception, after the timeout has already expired.
-            proc.wait(timeout=5)
-            raise
+    def delay_cleanup(pid: int, sig: int) -> None:
+        # Let the child exit normally after the timeout but before the runner
+        # assembles the captured output.
+        proc = processes.spy_return
+        assert proc.pid == pid
+        assert proc.poll() is None
+        parent.sendall(b"x")
+        assert proc.wait(timeout=5) == 0
 
-    mocker.patch.object(subprocess.Popen, "communicate", slow_timeout)
-    program = "import time; print('out', flush=True); time.sleep(0.25)"
-    result = measure_command([sys.executable, "-c", program], timeout=0.05)
+    cleanup = mocker.patch("os.killpg", side_effect=delay_cleanup)
+    program = (
+        "import socket; print('out', flush=True); "
+        "s = socket.socket(fileno=0); s.settimeout(5); s.recv(1)"
+    )
+    with parent, child:
+        result = measure_command(
+            [sys.executable, "-c", program], stdin=child.fileno(), timeout=0.05
+        )
+    cleanup.assert_called_once()
     assert (result.returncode, result.answer) == (None, None)
 
 

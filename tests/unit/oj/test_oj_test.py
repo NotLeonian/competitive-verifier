@@ -15,6 +15,7 @@ import pytest
 from pytest_mock import MockerFixture, MockType
 
 from competitive_verifier import oj
+from competitive_verifier.exec import ProcessResult
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
     JudgeStatus,
@@ -1487,6 +1488,37 @@ class TestMeasureCommand:
             "input: hello\nsecond\nthird\n",
             17,
         )
+
+    @pytest.mark.parametrize(
+        ("returncode", "deadline", "error"),
+        [
+            pytest.param(0, 1.0, VerificationTimeoutError, id="expired"),
+            pytest.param(0, 2.0, CaseExecutionError, id="in-time"),
+            pytest.param(17, 1.0, CaseExecutionError, id="failed-process"),
+        ],
+    )
+    def test_invalid_utf8_at_deadline(
+        self,
+        mocker: MockerFixture,
+        returncode: int,
+        deadline: float,
+        error: type[Exception],
+    ):
+        clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+        clock.perf_counter.return_value = 0.0
+        mocker.patch(
+            f"{OJ_TEST_MODULE}.run_process",
+            return_value=ProcessResult(returncode, 0.1, stdout=b"\xff"),
+        )
+
+        def decode(data: bytes, encoding: str) -> str:
+            clock.perf_counter.return_value = 1.0
+            return data.decode(encoding)
+
+        decoder = mocker.patch(f"{OJ_TEST_MODULE}.decode_output", side_effect=decode)
+        with pytest.raises(error):
+            measure_command([sys.executable], deadline=deadline)
+        decoder.assert_called_once_with(b"\xff", "utf-8")
 
     @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal exit codes")
     def test_signal_returncode(self):

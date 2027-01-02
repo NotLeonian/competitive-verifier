@@ -37,6 +37,19 @@ def remaining_seconds(deadline: float) -> float | None:
     return max(0.0, deadline - time.perf_counter())
 
 
+def _prepare_tempdir(tempdir: ForcePosixPath | None, *, deadline: float) -> None:
+    if tempdir is None:
+        return
+    if remaining_seconds(deadline) == 0:
+        raise VerificationTimeoutError
+    try:
+        tempdir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        if remaining_seconds(deadline) == 0:
+            raise VerificationTimeoutError from e
+        raise
+
+
 def _exec_until(command: ShellCommandLike, *, deadline: float) -> bool:
     """Run the command and return whether it succeeded.
 
@@ -165,8 +178,7 @@ class CommandVerification(BaseVerification):
         *,
         deadline: float = float("inf"),
     ) -> ResultStatus:
-        if self.tempdir:
-            self.tempdir.mkdir(parents=True, exist_ok=True)
+        _prepare_tempdir(self.tempdir, deadline=deadline)
         if _exec_until(self.command, deadline=deadline):
             return ResultStatus.SUCCESS
         return ResultStatus.FAILURE
@@ -178,8 +190,7 @@ class CommandVerification(BaseVerification):
         deadline: float = float("inf"),
     ) -> bool:
         if self.compile:
-            if self.tempdir:
-                self.tempdir.mkdir(parents=True, exist_ok=True)
+            _prepare_tempdir(self.tempdir, deadline=deadline)
             return _exec_until(self.compile, deadline=deadline)
         return True
 
@@ -327,9 +338,7 @@ class LocalProblemVerification(BaseProblemVerification):
         *,
         deadline: float = float("inf"),
     ) -> bool:
-        if self.tempdir is not None:
-            self.tempdir.mkdir(parents=True, exist_ok=True)
-
+        _prepare_tempdir(self.tempdir, deadline=deadline)
         return super().run_compile_command(params, deadline=deadline)
 
 

@@ -136,11 +136,14 @@ def _run_timed_command(
     if result.returncode is None:
         # A partial UTF-8 character at the timeout must not cause a decoding error.
         return None, None, result.elapsed
-    return (
-        decode_output(result.stdout, "utf-8") or "",
-        result.returncode,
-        result.elapsed,
-    )
+    try:
+        answer = decode_output(result.stdout, "utf-8") or ""
+    except UnicodeDecodeError:
+        # A late decoding error must not hide a known process failure.
+        if result.returncode == 0:
+            _check_deadline(deadline)
+        raise
+    return answer, result.returncode, result.elapsed
 
 
 def run_command(

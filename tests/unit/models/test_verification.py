@@ -21,6 +21,7 @@ from competitive_verifier.models import (
     ResultStatus,
     ShellCommand,
     Verification,
+    VerificationTimeoutError,
     remaining_seconds,
 )
 from competitive_verifier.models.verification import BaseProblemVerification
@@ -817,6 +818,43 @@ class TestCommandVerification:
             shell=True,
             text=True,
         )
+
+
+@pytest.mark.parametrize("operation", ["run", "compile", "local-compile"])
+@pytest.mark.parametrize(
+    ("deadline", "error"),
+    [
+        pytest.param(0, VerificationTimeoutError, id="before-mkdir"),
+        pytest.param(1, VerificationTimeoutError, id="during-mkdir"),
+        pytest.param(2, PermissionError, id="in-time"),
+    ],
+)
+def test_tempdir_deadline(
+    mocker: MockerFixture, operation: str, deadline: float, error: type[Exception]
+):
+    tempdir = pathlib.Path("work")
+    command = CommandVerification(command="run", compile="build", tempdir=tempdir)
+    run = command.run if operation == "run" else command.run_compile_command
+    if operation == "local-compile":
+        run = LocalProblemVerification(
+            command="run", input=pathlib.Path("cases"), tempdir=tempdir
+        ).run_compile_command
+    clock = mocker.patch("competitive_verifier.models.verification.time")
+    clock.perf_counter.return_value = 0
+    failure = PermissionError("mkdir failed")
+
+    def fail_mkdir(*, parents: bool, exist_ok: bool) -> None:
+        clock.perf_counter.return_value = 1
+        raise failure
+
+    mkdir = mocker.patch.object(pathlib.Path, "mkdir", side_effect=fail_mkdir)
+    execute = mocker.patch.object(ShellCommand, "exec_command")
+    with pytest.raises(error) as exc:
+        run(deadline=deadline)
+    assert mkdir.called == (deadline > 0)
+    if error is PermissionError:
+        assert exc.value is failure
+    execute.assert_not_called()
 
 
 def test_problem_verification_invalid_url():
