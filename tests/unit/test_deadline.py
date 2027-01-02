@@ -294,6 +294,17 @@ def test_completed_process_keeps_exit_code_after_late_poll(mocker: MockerFixture
 
 
 @pytest.mark.usefixtures("posix_fallback")
+def test_posix_exit_between_poll_and_deadline_check(mocker: MockerFixture):
+    proc = mocker.Mock(stdin=None, stdout=None, stderr=None)
+    mocker.patch("subprocess.Popen").return_value.__enter__.return_value = proc
+    mocker.patch("os.killpg")
+    # The child exits after the first poll, before the verifier checks the clock.
+    proc.poll.side_effect = [None, 17]
+    mocker.patch("competitive_verifier.oj._posix_run.remaining_seconds", return_value=0)
+    assert exec_command(PASS, timeout=5).returncode == 17
+
+
+@pytest.mark.usefixtures("posix_fallback")
 @pytest.mark.parametrize("capped", [False, True], ids=["full", "capped"])
 def test_exit_after_posix_wait_timeout(mocker: MockerFixture, capped: bool):
     proc = mocker.Mock(stdin=None, stdout=None, stderr=None)
@@ -316,10 +327,52 @@ def windows_process(mocker: MockerFixture) -> tuple[MockType, MockType]:
     if sys.platform != "win32":
         pytest.skip("requires the Windows runner")
     kernel = mocker.patch.object(_windows_job, "_kernel32")
-    mocker.patch.object(_windows_job, "_resume_primary_thread")
     proc = mocker.patch("subprocess.Popen").return_value.__enter__.return_value
+    # Match the owner PID in the zero-initialized thread entry.
+    proc.pid = 0
+    kernel.Thread32First.return_value = True
+    kernel.Thread32Next.return_value = False
     proc.stdin = proc.stdout = proc.stderr = None
-    return proc, kernel.TerminateJobObject
+    return proc, kernel
+
+
+@pytest.mark.parametrize("stage", ["AssignProcessToJobObject", "OpenThread"])
+def test_windows_deadline_before_resume(
+    mocker: MockerFixture, windows_process: tuple[MockType, MockType], stage: str
+):
+    proc, kernel = windows_process
+    deadline = time.perf_counter() + 5
+    clock = mocker.patch.object(_windows_job, "time")
+    clock.perf_counter.return_value = deadline - 1
+
+    def expire(*args: object) -> int:
+        clock.perf_counter.return_value = deadline
+        return 1
+
+    getattr(kernel, stage).side_effect = expire
+    with pytest.raises(subprocess.TimeoutExpired):
+        exec_command(PASS, deadline=deadline)
+    assert kernel.OpenThread.called == (stage == "OpenThread")
+    kernel.ResumeThread.assert_not_called()
+    kernel.TerminateJobObject.assert_called_once()
+    proc.wait.assert_not_called()
+
+
+@pytest.mark.parametrize(("remaining", "milliseconds"), [(0.0001, 1), (1.0005, 1001)])
+def test_windows_fractional_wait(
+    mocker: MockerFixture,
+    windows_process: tuple[MockType, MockType],
+    remaining: float,
+    milliseconds: int,
+):
+    proc, kernel = windows_process
+    mocker.patch.object(_windows_job, "remaining_seconds", return_value=remaining)
+    proc.wait.return_value = 17
+    result = exec_command(PASS, timeout=5)
+    kernel.ResumeThread.assert_called_once()
+    # Popen.wait truncates to a whole number of milliseconds on Windows.
+    assert int(proc.wait.call_args.kwargs["timeout"] * 1000) == milliseconds
+    assert result.returncode == 17
 
 
 @pytest.mark.parametrize("capped", [False, True], ids=["full", "capped"])
@@ -351,7 +404,7 @@ def test_exit_after_windows_wait_timeout(
 def test_windows_leader_exits_before_readers_finish(
     mocker: MockerFixture, windows_process: tuple[MockType, MockType]
 ):
-    proc, terminate = windows_process
+    proc, kernel = windows_process
     terminated = Event()
 
     def read_output() -> bytes:
@@ -363,7 +416,7 @@ def test_windows_leader_exits_before_readers_finish(
         terminated.set()
         return True
 
-    terminate.side_effect = stop_job
+    kernel.TerminateJobObject.side_effect = stop_job
     proc.stdout = mocker.Mock()
     proc.stdout.read.side_effect = read_output
     proc.stderr = io.BytesIO(b"err")
@@ -413,19 +466,27 @@ def test_linux_supervisor_deadline_expires_during_target_startup():
     assert _linux_supervisor.command_time_limit(1.0, timeout, deadline=1.0) > 1.0
 
 
-@pytest.mark.parametrize("before_poll", [0.0, 2.0], ids=["on-time", "late"])
+@pytest.mark.parametrize(
+    ("before_poll", "statuses"),
+    [
+        pytest.param(0.0, [17], id="on-time"),
+        pytest.param(2.0, [17], id="late"),
+        pytest.param(0.0, [None, 17], id="exit-before-deadline-check"),
+    ],
+)
 def test_linux_supervisor_keeps_observed_exit_code(
-    mocker: MockerFixture, before_poll: float
+    mocker: MockerFixture, before_poll: float, statuses: list[int | None]
 ):
     if sys.platform != "linux":
         pytest.skip("requires the Linux supervisor")
     clock = mocker.patch.object(_linux_supervisor, "time")
-    # The supervisor can be descheduled between launch and its first poll.
+    # The supervisor can be descheduled before or after its first poll.
     clock.perf_counter.return_value = before_poll
+    results = iter(statuses)
 
-    def poll_leader(proc: subprocess.Popen[bytes]) -> int:
+    def poll_leader(proc: subprocess.Popen[bytes]) -> int | None:
         clock.perf_counter.return_value = 2.0
-        return 17
+        return next(results)
 
     mocker.patch.object(_linux_supervisor, "_poll_leader", poll_leader)
     control, child_exit = socket.socketpair()

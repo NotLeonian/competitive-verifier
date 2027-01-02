@@ -51,7 +51,8 @@ def _wait(
             return status
         remaining = remaining_seconds(end)
         if remaining == 0:
-            return None
+            # The leader may have exited between the poll and the clock check.
+            return proc.poll()
         if selector.get_map():
             # A descendant may hold a pipe open after the leader exits.
             _read_ready(selector, 0.1 if remaining is None else min(0.1, remaining))

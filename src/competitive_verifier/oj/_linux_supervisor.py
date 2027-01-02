@@ -109,7 +109,8 @@ def wait_for_exit(
                 return status
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
-                return None
+                # The leader may have exited between the poll and the clock check.
+                return _poll_leader(proc)
             # epoll stores milliseconds in a signed int.
             remaining = min(remaining, (2**31 - 1) // 1000)
             # Even an empty poll can race with the leader's exit. Recheck it above.

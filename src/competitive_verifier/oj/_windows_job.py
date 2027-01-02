@@ -73,7 +73,7 @@ def _handle(handle: int | None) -> Generator[int, None, None]:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _resume_primary_thread(pid: int) -> None:
+def _resume_primary_thread(pid: int, *, deadline: float) -> None:
     # Popen closes the primary thread handle. The suspended process has not run
     # any code yet, so its only thread is the one CreateProcess started.
     with _handle(_kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) as snapshot:
@@ -85,6 +85,9 @@ def _resume_primary_thread(pid: int) -> None:
                 with _handle(
                     _kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.thread_id)
                 ) as thread:
+                    # Finding the primary thread can use up the remaining budget.
+                    if time.perf_counter() >= deadline:
+                        return
                     if _kernel32.ResumeThread(thread) == wintypes.DWORD(-1).value:
                         raise ctypes.WinError(ctypes.get_last_error())
                 return
@@ -105,6 +108,7 @@ def popen(
     stdin: BinaryIO | int | None,
     stdout: int | None,
     stderr: TextIO | int | None,
+    deadline: float,
 ) -> Generator[
     tuple[subprocess.Popen[bytes], Future[bytes] | None, Future[bytes] | None],
     None,
@@ -145,7 +149,9 @@ def popen(
             errors = (
                 readers.submit(proc.stderr.read) if proc.stderr is not None else None
             )
-            _resume_primary_thread(proc.pid)
+            # On expiry, leave the child suspended until job cleanup.
+            if time.perf_counter() < deadline:
+                _resume_primary_thread(proc.pid, deadline=deadline)
             yield proc, output, errors
         finally:
             if not assigned:
@@ -162,8 +168,13 @@ def _wait(proc: subprocess.Popen[bytes], end: float) -> int | None:
     while True:
         remaining = remaining_seconds(end)
         wait = None if remaining is None else min(remaining, (2**31 - 1) // 1000)
+        timeout = wait
+        if wait:
+            # Popen.wait truncates to milliseconds. Avoid losing a millisecond
+            # when converting the rounded value (e.g. 1001 ms) back to seconds.
+            timeout = math.nextafter(math.ceil(wait * 1000) / 1000, math.inf)
         try:
-            return proc.wait(timeout=wait)
+            return proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             # Retry only when the OS limit shortened the wait.
             if wait == remaining:
@@ -192,6 +203,7 @@ def run(
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
+            deadline=deadline,
         ) as (proc, output, errors):
             started = time.perf_counter()
             # Start the command timer only if startup left time to run it.
