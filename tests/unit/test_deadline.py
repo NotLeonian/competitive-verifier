@@ -9,7 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import Never
+from typing import TYPE_CHECKING, Never
 
 import pytest
 from pytest_mock import MockerFixture
@@ -34,8 +34,10 @@ from competitive_verifier.oj.oj_test import (
     special_judge,
 )
 
-if sys.platform == "linux":
+if TYPE_CHECKING or sys.platform == "linux":
     from competitive_verifier.oj import _linux_run, _linux_supervisor
+if TYPE_CHECKING or sys.platform == "win32":
+    from competitive_verifier.oj import _windows_job
 
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 PASS = [sys.executable, "-c", "pass"]
@@ -304,6 +306,55 @@ def test_exit_after_posix_wait_timeout(mocker: MockerFixture, capped: bool):
     else:
         with pytest.raises(subprocess.TimeoutExpired):
             exec_command(PASS, timeout=wait)
+
+
+@pytest.mark.parametrize(
+    ("remaining", "pipe_open", "expected"),
+    [
+        pytest.param(5.0, None, None, id="full-process-wait"),
+        pytest.param(10_000_000.0, None, 17, id="capped-process-wait"),
+        pytest.param(0.05, True, 17, id="inherited-pipe"),
+        pytest.param(0.05, False, None, id="closed-pipe"),
+    ],
+)
+def test_exit_after_windows_wait_timeout(
+    mocker: MockerFixture,
+    remaining: float,
+    pipe_open: bool | None,
+    expected: int | None,
+):
+    if sys.platform != "win32":
+        pytest.skip("requires the Windows runner")
+    popen = mocker.patch.object(_windows_job, "popen")
+    proc = popen.return_value.__enter__.return_value
+    proc.stdout = None if pipe_open is None else mocker.Mock(closed=not pipe_open)
+    proc.stderr = None
+    proc.communicate.side_effect = subprocess.TimeoutExpired(PASS, remaining)
+    proc.poll.return_value = 17
+    mocker.patch.object(_windows_job, "remaining_seconds", return_value=remaining)
+
+    start = time.perf_counter()
+    result = _windows_job.run(
+        PASS,
+        env=None,
+        stdin=None,
+        stdout=None if pipe_open is None else subprocess.PIPE,
+        stderr=None,
+        timeout=None,
+        deadline=start + remaining,
+        cwd=None,
+        begin=start,
+    )
+    assert result.returncode == expected
+    assert result.deadline_expired == (expected is None)
+
+
+def test_linux_supervisor_deadline_expires_during_target_startup():
+    if sys.platform != "linux":
+        pytest.skip("requires the Linux supervisor")
+    timeout = float("-inf")
+    assert _linux_supervisor.command_time_limit(0.0, timeout, deadline=1.0) == timeout
+    assert _linux_supervisor.command_time_limit(1.0, timeout, deadline=1.0) > 1.0
 
 
 def test_linux_supervisor_keeps_observed_exit_code(mocker: MockerFixture):

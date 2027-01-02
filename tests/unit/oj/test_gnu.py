@@ -51,6 +51,17 @@ def test_discovery_timeout_can_be_retried(
     assert gnu.time_command() == "time"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="GNU time is only probed on POSIX")
+@pytest.mark.parametrize("timed", [False, True])
+def test_check_gnu_time_ignores_stdout_encoding(tmp_path: pathlib.Path, timed: bool):
+    candidate = tmp_path / "time"
+    candidate.write_text('#!/bin/sh\necho "10 KB" > "$4"\necho check_gnu_time\n')
+    candidate.chmod(0o755)
+    deadline = time.perf_counter() + 10 if timed else float("inf")
+    with mock.patch.object(sys, "stdout", encoding="utf-16"):
+        assert gnu.check_gnu_time(str(candidate), deadline=deadline)
+
+
 def test_find_gnu_time_candidate(mocker: MockerFixture):
     find_gnu_time = mocker.patch.object(gnu, "_find_gnu_time", return_value=None)
     with mock.patch("os.name", "posix"):
@@ -84,37 +95,37 @@ def test_find_gnu_time(os_name: str, expected: str, mocker: MockerFixture):
 
 test_check_gnu_time_params = [
     (
-        CompletedProcess[str](
+        CompletedProcess[bytes](
             "dummy",
             returncode=0,
-            stdout="check_gnu_time",
+            stdout=b"check_gnu_time\n",
         ),
         "1024 KB\n\n",
         True,
     ),
     (
-        CompletedProcess[str](
+        CompletedProcess[bytes](
             "dummy",
             returncode=0,
-            stdout="error",
+            stdout=b"error",
         ),
-        "invalid",
+        "1024 KB\n",
         False,
     ),
     (
-        CompletedProcess[str](
+        CompletedProcess[bytes](
             "dummy",
             returncode=1,
-            stdout="check_gnu_time",
+            stdout=b"check_gnu_time",
         ),
         "1024 KB\n\n",
         False,
     ),
     (
-        CompletedProcess[str](
+        CompletedProcess[bytes](
             "dummy",
             returncode=0,
-            stdout="check_gnu_time",
+            stdout=b"check_gnu_time",
         ),
         "invalid",
         False,
@@ -132,7 +143,7 @@ test_check_gnu_time_params = [
     test_check_gnu_time_params,
 )
 def test_check_gnu_time(
-    command_result: CompletedProcess[str] | type[Exception],
+    command_result: CompletedProcess[bytes] | type[Exception],
     outdata: str,
     expected: bool,
     testtemp: pathlib.Path,

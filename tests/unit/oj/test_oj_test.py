@@ -1435,6 +1435,28 @@ class TestMeasureCommand:
         with pytest.raises(FileNotFoundError):
             run_command([str(tmp_path / "missing")], env=None, stdin=None, timeout=10)
 
+    @pytest.mark.parametrize(
+        ("deadline", "error"),
+        [
+            pytest.param(0, VerificationTimeoutError, id="before-lookup"),
+            pytest.param(1, VerificationTimeoutError, id="during-lookup"),
+            pytest.param(2, CaseExecutionError, id="missing-in-time"),
+        ],
+    )
+    def test_failed_executable_lookup(
+        self, mocker: MockerFixture, deadline: float, error: type[Exception]
+    ):
+        clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+        clock.perf_counter.return_value = 0
+
+        def missing(command: str) -> None:
+            clock.perf_counter.return_value = 1
+
+        lookup = mocker.patch("shutil.which", side_effect=missing)
+        with pytest.raises(error):
+            measure_command("missing", deadline=deadline)
+        assert lookup.called == (deadline > 0)
+
     def test_linux_fallback_only_before_launch(
         self,
         tmp_path: pathlib.Path,

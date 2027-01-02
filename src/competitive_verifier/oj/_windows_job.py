@@ -194,6 +194,13 @@ def run(
                     output, errors = proc.communicate(timeout=wait)
                     break
                 except subprocess.TimeoutExpired:
+                    # With no pipes left to drain, a full wait already confirmed
+                    # the process timed out. Polling again could see a late exit.
+                    if wait == remaining and all(
+                        pipe is None or pipe.closed
+                        for pipe in (proc.stdout, proc.stderr)
+                    ):
+                        raise
                     leader_status = proc.poll()
                     if leader_status is not None or remaining_seconds(end) == 0:
                         # Let the context manager stop descendants and drain

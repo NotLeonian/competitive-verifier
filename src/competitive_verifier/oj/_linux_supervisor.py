@@ -128,6 +128,16 @@ def _on_sigchld(_signal: int, _frame: FrameType | None) -> None:
     pass
 
 
+def command_time_limit(
+    launched: float, timeout: float | None, deadline: float
+) -> float:
+    # Startup counts against the overall deadline. Only start the command's
+    # timer if there is still time left, even for a negative timeout.
+    if launched >= deadline or timeout is None:
+        return float("inf")
+    return launched + timeout
+
+
 def _run(
     control: socket.socket,
     command: list[str] | str,
@@ -148,13 +158,7 @@ def _run(
                 command, shell=isinstance(command, str), env=env, start_new_session=True
             ) as proc:
                 try:
-                    # The verifier's absolute deadline includes supervisor startup.
-                    # The solution's time limit only starts once it is running.
-                    limit = (
-                        float("inf")
-                        if timeout is None
-                        else time.perf_counter() + timeout
-                    )
+                    limit = command_time_limit(time.perf_counter(), timeout, deadline)
                     # Preserve the command's inherited signal mask, but always
                     # receive SIGCHLD in the supervisor itself.
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})

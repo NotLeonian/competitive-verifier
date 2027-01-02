@@ -178,7 +178,9 @@ def measure_command(
         raise CaseExecutionError
 
     with gnu.GnuTimeWrapper(enabled=gnu_time, deadline=deadline) as gw:
+        _check_deadline(deadline)
         if shutil.which(argv[0]) is None:
+            _check_deadline(deadline)
             raise CaseExecutionError
 
         argv = gw.get_command(argv)

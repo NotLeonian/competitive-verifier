@@ -139,14 +139,13 @@ def check_gnu_time(gnu_time: str, *, deadline: float = math.inf) -> bool:
                     "echo",
                     "check_gnu_time",
                 ],
-                text=True,
                 capture_output=True,
                 check=True,
                 deadline=deadline,
             )
             if (
                 ret.returncode == 0
-                and ret.stdout.rstrip() == "check_gnu_time"
+                and ret.stdout.rstrip() == b"check_gnu_time"
                 and re.match(r"^\d+ KB$", tmp.read_text("utf-8").strip())
             ):
                 return True
