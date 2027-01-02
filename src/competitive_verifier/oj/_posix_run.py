@@ -45,8 +45,13 @@ def _wait(
         else:
             # Keep finite waits within the OS limit for millisecond timeouts.
             wait = None if remaining is None else min(remaining, (2**31 - 1) // 1000)
-            with suppress(subprocess.TimeoutExpired):
+            try:
                 return proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                # Only a capped wait can expire before the deadline. A later
+                # poll must not override a timeout covering the entire budget.
+                if wait == remaining:
+                    return None
 
 
 def run(

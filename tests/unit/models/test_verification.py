@@ -1,3 +1,4 @@
+import math
 import os
 import pathlib
 import subprocess
@@ -8,7 +9,7 @@ from typing import Any, NamedTuple
 from unittest.mock import PropertyMock
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from pytest_mock import MockerFixture
 
 from competitive_verifier.models import (
@@ -20,6 +21,7 @@ from competitive_verifier.models import (
     ResultStatus,
     ShellCommand,
     Verification,
+    remaining_seconds,
 )
 from competitive_verifier.models.verification import BaseProblemVerification
 from competitive_verifier.oj import LocalProblem, problem_from_url
@@ -70,6 +72,27 @@ def from_url_force(url: str):
 class DataVerificationParams:
     default_tle: float | None = 22
     default_mle: float | None = 128
+
+
+def test_remaining_seconds_rejects_nan_deadline():
+    with pytest.raises(ValueError, match="NaN"):
+        remaining_seconds(math.nan)
+
+
+@pytest.mark.parametrize("value", [math.nan, "NaN"])
+def test_problem_rejects_nan_tle(value: float | str):
+    with pytest.raises(ValidationError, match="NaN"):
+        ProblemVerification.model_validate(
+            {"command": "solve", "problem": "https://example.com", "tle": value}
+        )
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+def test_local_problem_accepts_infinite_tle(value: float):
+    problem = LocalProblemVerification(
+        command="solve", input=pathlib.Path("cases"), tle=value
+    )
+    assert problem.tle == value
 
 
 test_command_union_json_params: list[tuple[Verification, str, str]] = [

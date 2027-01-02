@@ -1,6 +1,6 @@
 import math
 import pathlib
-from argparse import ArgumentParser
+from argparse import ArgumentParser, ArgumentTypeError
 from functools import cached_property
 from logging import getLogger
 from typing import Literal
@@ -14,12 +14,21 @@ from competitive_verifier.arg import (
     VerifyFilesJsonArguments,
     WriteSummaryArguments,
 )
+from competitive_verifier.exec import validate_time_limit
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import VerificationInput, VerifyCommandResult
+from competitive_verifier.models.verification import TimeLimit
 
 from .verifier import ChangeDetection, SplitState, Verifier
 
 logger = getLogger(__name__)
+
+
+def _parse_time_limit(value: str) -> float:
+    try:
+        return validate_time_limit(float(value))
+    except ValueError as exc:
+        raise ArgumentTypeError(str(exc)) from exc
 
 
 class Verify(
@@ -32,8 +41,8 @@ class Verify(
         default="verify",
         description="Verify library",
     )
-    timeout: float = math.inf
-    default_tle: float | None = None
+    timeout: TimeLimit = math.inf
+    default_tle: TimeLimit | None = None
     default_mle: float | None = None
 
     prev_result: pathlib.Path | None = None
@@ -101,14 +110,14 @@ class Verify(
         super().add_parser(parser)
         parser.add_argument(
             "--timeout",
-            type=float,
+            type=_parse_time_limit,
             default=math.inf,
             help="Timeout seconds. if value is zero, it is same to math.inf.",
         )
         parser.add_argument(
             "--tle",
             dest="default_tle",
-            type=float,
+            type=_parse_time_limit,
             default=None,
             help="Threshold seconds to be TLE",
         )

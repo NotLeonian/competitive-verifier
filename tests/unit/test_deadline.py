@@ -88,6 +88,22 @@ def test_exec_command_timeout():
         exec_command(SLEEP, timeout=0.05)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "deadline"), [(float("nan"), float("inf")), (None, float("nan"))]
+)
+def test_nan_limits_rejected_before_launch(
+    mocker: MockerFixture, timeout: float | None, deadline: float
+):
+    launch = mocker.patch("subprocess.Popen", side_effect=AssertionError)
+    discover = mocker.patch("competitive_verifier.oj.gnu.time_command")
+    with pytest.raises(ValueError, match="NaN"):
+        exec_command(PASS, timeout=timeout, deadline=deadline)
+    with pytest.raises(ValueError, match="NaN"):
+        measure_command(PASS, timeout=timeout, deadline=deadline, gnu_time=True)
+    discover.assert_not_called()
+    launch.assert_not_called()
+
+
 @pytest.mark.usefixtures("without_linux_supervisor")
 def test_negative_infinite_timeout_precedes_finite_deadline():
     command = [sys.executable, "-c", "import time; time.sleep(0.5)"]
@@ -270,6 +286,24 @@ def test_completed_process_keeps_exit_code_after_late_poll(mocker: MockerFixture
         [sys.executable, "-c", "raise SystemExit(17)"], deadline=deadline
     )
     assert result.returncode == 17
+
+
+@pytest.mark.usefixtures("posix_fallback")
+@pytest.mark.parametrize("capped", [False, True], ids=["full", "capped"])
+def test_exit_after_posix_wait_timeout(mocker: MockerFixture, capped: bool):
+    proc = mocker.Mock(stdin=None, stdout=None, stderr=None)
+    mocker.patch("subprocess.Popen").return_value.__enter__.return_value = proc
+    mocker.patch("os.killpg")
+    # The leader exits between wait() timing out and the next poll().
+    wait = (2**31 - 1) // 1000 if capped else 5
+    proc.poll.side_effect = [None, 17]
+    proc.wait.side_effect = [subprocess.TimeoutExpired(PASS, wait), 17]
+
+    if capped:
+        assert exec_command(PASS, timeout=wait + 5).returncode == 17
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            exec_command(PASS, timeout=wait)
 
 
 def test_linux_supervisor_keeps_observed_exit_code(mocker: MockerFixture):

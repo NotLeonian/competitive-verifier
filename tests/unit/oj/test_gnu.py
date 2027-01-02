@@ -1,4 +1,7 @@
+import os
 import pathlib
+import sys
+import time
 from contextlib import nullcontext
 from subprocess import CompletedProcess
 from unittest import mock
@@ -6,7 +9,8 @@ from unittest import mock
 import pytest
 from pytest_mock import MockerFixture
 
-from competitive_verifier.oj import gnu
+from competitive_verifier.models import VerificationTimeoutError
+from competitive_verifier.oj import gnu, oj_test
 
 
 @pytest.fixture(autouse=True)
@@ -16,13 +20,44 @@ def reset_time_command_cache():
     gnu.time_command.cache_clear()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="GNU time is only probed on POSIX")
+@pytest.mark.parametrize("initial_probe", [True, False], ids=["message", "measure"])
+def test_discovery_timeout_can_be_retried(
+    initial_probe: bool,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+):
+    candidate = tmp_path / "time"
+    candidate.write_text("#!/bin/sh\nsleep 2\n")
+    candidate.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    start = time.perf_counter()
+    deadline = start + 0.25
+    if initial_probe:
+        args = oj_test.OjTestArguments(
+            "solution", mocker.Mock(), None, None, None, deadline=deadline
+        )
+        with pytest.raises(VerificationTimeoutError):
+            oj_test.gnu_time_message(args)
+    else:
+        with pytest.raises(VerificationTimeoutError):
+            oj_test.measure_command(
+                [sys.executable, "-c", "pass"], gnu_time=True, deadline=deadline
+            )
+    assert time.perf_counter() - start < 1.5
+
+    candidate.write_text('#!/bin/sh\necho "10 KB" > "$4"\necho check_gnu_time\n')
+    assert gnu.time_command() == "time"
+
+
 def test_find_gnu_time_candidate(mocker: MockerFixture):
     find_gnu_time = mocker.patch.object(gnu, "_find_gnu_time", return_value=None)
     with mock.patch("os.name", "posix"):
         gnu.time_command()
 
     find_gnu_time.assert_called_once_with(
-        ["time", "gtime", "/bin/time", "/usr/bin/time"]
+        ["time", "gtime", "/bin/time", "/usr/bin/time"], deadline=float("inf")
     )
 
 
@@ -39,7 +74,7 @@ def test_find_gnu_time_candidate_windows(mocker: MockerFixture):
     [("nt", None), ("posix", "/bin/time")],
 )
 def test_find_gnu_time(os_name: str, expected: str, mocker: MockerFixture):
-    def check(gnu_time: str) -> bool:
+    def check(gnu_time: str, *, deadline: float) -> bool:
         return gnu_time == "/bin/time"
 
     mocker.patch.object(gnu, "check_gnu_time", side_effect=check)

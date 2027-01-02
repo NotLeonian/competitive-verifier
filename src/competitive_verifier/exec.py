@@ -1,3 +1,4 @@
+import math
 import os
 import subprocess
 import sys
@@ -17,6 +18,13 @@ if TYPE_CHECKING:
 
 
 logger = getLogger(__name__)
+
+
+def validate_time_limit(value: float) -> float:
+    """Keep infinities meaningful while rejecting unordered time limits."""
+    if math.isnan(value):
+        raise ValueError("Time limit must not be NaN.")
+    return value
 
 
 @dataclass
@@ -102,7 +110,7 @@ def exec_command(
         logger.info("subprocess.run: %s", command)
 
     with log.group(f"subprocess.run: {command}") if group_log else nullcontext():
-        if timeout is not None or deadline < float("inf"):
+        if timeout is not None or deadline != math.inf:
             # Supervise the entire process tree, including owners of inherited pipes.
             remaining = max(0.0, deadline - time.perf_counter())
             process = competitive_verifier.oj.oj_test.run_process(

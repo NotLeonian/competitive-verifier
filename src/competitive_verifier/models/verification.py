@@ -4,9 +4,10 @@ import time
 from abc import ABC, abstractmethod
 from typing import Annotated, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 import competitive_verifier
+from competitive_verifier.exec import validate_time_limit
 
 from .path import ForcePosixPath
 from .problem import TestCaseProvider
@@ -22,12 +23,15 @@ class VerificationTimeoutError(Exception):
 # Deprecated typo alias kept for compatibility with previous releases.
 VerifcationTimeoutError = VerificationTimeoutError
 
+TimeLimit = Annotated[float, AfterValidator(validate_time_limit)]
+
 
 def remaining_seconds(deadline: float) -> float | None:
     """Seconds left until ``deadline`` (a ``time.perf_counter()`` value).
 
     ``None`` if there is no deadline.
     """
+    validate_time_limit(deadline)
     if deadline == math.inf:
         return None
     return max(0.0, deadline - time.perf_counter())
@@ -198,7 +202,7 @@ class BaseProblemVerification(BaseVerification, ABC):
     )
     """The absolute or relative error to be considered as correct.
     """
-    tle: float | None = Field(
+    tle: TimeLimit | None = Field(
         default=None,
         examples=[10],
         description="The TLE time in seconds.",

@@ -11,6 +11,7 @@ from typing import Literal
 
 from competitive_verifier import git, log
 from competitive_verifier.download import download_files as run_download
+from competitive_verifier.exec import validate_time_limit
 from competitive_verifier.models import (
     FileResult,
     NeedVerification,
@@ -87,7 +88,9 @@ class InputContainer(ABC):
         self.change_detection = change_detection
         self.split_state = split_state
         self.download = download
-        self.default_tle = default_tle
+        self.default_tle = (
+            validate_time_limit(default_tle) if default_tle is not None else None
+        )
         self.default_mle = default_mle
 
     @abstractmethod
@@ -267,7 +270,7 @@ class BaseVerifier(InputContainer):
             default_mle=default_mle,
         )
         self._input = verifications
-        self.timeout = timeout
+        self.timeout = validate_time_limit(timeout)
         self._result = None
         self._testdata_sync_errors: dict[pathlib.Path, Exception] = {}
 

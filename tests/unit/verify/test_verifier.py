@@ -1,4 +1,5 @@
 import datetime as dt
+import math
 import pathlib
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -26,6 +27,20 @@ from competitive_verifier.verify.verifier import (
 )
 
 SUCCESS = ResultStatus.SUCCESS
+
+
+@pytest.mark.parametrize(("timeout", "tle"), [(math.nan, None), (1, math.nan)])
+def test_verifier_rejects_nan_time_limit(timeout: float, tle: float | None):
+    with pytest.raises(ValueError, match="NaN"):
+        Verifier(
+            VerificationInput(),
+            timeout=timeout,
+            default_tle=tle,
+            default_mle=None,
+            prev_result=None,
+            split_state=None,
+            use_git_timestamp=False,
+        )
 
 
 def test_default_verification_time_has_timezone():

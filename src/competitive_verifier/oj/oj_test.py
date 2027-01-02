@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from logging import getLogger
 from typing import BinaryIO, TextIO
 
-from competitive_verifier.exec import ProcessResult, decode_output
+from competitive_verifier.exec import ProcessResult, decode_output, validate_time_limit
 from competitive_verifier.log import GitHubMessageParams
 from competitive_verifier.models import (
     JudgeStatus,
@@ -55,6 +55,12 @@ class OjExecInfo:
     """The returncode of the executed command"""
 
 
+def _validate_limits(timeout: float | None, deadline: float) -> None:
+    validate_time_limit(deadline)
+    if timeout is not None:
+        validate_time_limit(timeout)
+
+
 def run_process(
     command: list[str] | str,
     *,
@@ -67,6 +73,7 @@ def run_process(
     cwd: str | None,
 ) -> ProcessResult:
     """Supervise the command until its own timeout or the verification deadline."""
+    _validate_limits(timeout, deadline)
     if time.perf_counter() >= deadline:
         return ProcessResult(None, 0.0, deadline_expired=True)
     if sys.platform == "linux":
@@ -164,12 +171,13 @@ def measure_command(
     deadline: float = math.inf,
     gnu_time: bool = False,
 ) -> OjExecInfo:
+    _validate_limits(timeout, deadline)
     argv = shlex.split(command) if isinstance(command, str) else command
 
     if not argv:
         raise CaseExecutionError
 
-    with gnu.GnuTimeWrapper(enabled=gnu_time) as gw:
+    with gnu.GnuTimeWrapper(enabled=gnu_time, deadline=deadline) as gw:
         if shutil.which(argv[0]) is None:
             raise CaseExecutionError
 
@@ -346,29 +354,10 @@ def _checked_pairs(
         yield pair
 
 
-def compare_answer(
-    actual: str, expected: str, *, error: float | None, deadline: float = math.inf
+def _compare_with_tolerance(
+    actual: str, expected: str, *, error: float, deadline: float
 ) -> bool:
-    """Compare outputs, allowing a numeric tolerance when error is set."""
-    _check_deadline(deadline)
-    actual = actual.replace("\r\n", "\n")
-    expected = expected.replace("\r\n", "\n")
-
-    # match
-    if actual == expected:
-        return True
-
     try:
-        if error is None:
-            actual_words = actual.split()
-            expected_words = expected.split()
-            if all(
-                x == y
-                for x, y in _checked_pairs(actual_words, expected_words, deadline)
-            ):
-                logger.warning("This was AC if spaces and newlines were ignored.")
-            return False
-
         actual_lines = actual.rstrip("\n").split("\n")
         expected_lines = expected.rstrip("\n").split("\n")
 
@@ -385,6 +374,40 @@ def compare_answer(
         return False
 
     return True
+
+
+def compare_answer(
+    actual: str, expected: str, *, error: float | None, deadline: float = math.inf
+) -> bool:
+    """Compare outputs, allowing a numeric tolerance when error is set."""
+    _check_deadline(deadline)
+    actual = actual.replace("\r\n", "\n")
+    expected = expected.replace("\r\n", "\n")
+
+    exact = actual == expected
+    _check_deadline(deadline)
+    if exact:
+        return True
+    if error is not None:
+        matches = _compare_with_tolerance(
+            actual, expected, error=error, deadline=deadline
+        )
+        _check_deadline(deadline)
+        return matches
+
+    # Strict comparison already established WA. Only the warning is optional.
+    try:
+        actual_words = actual.split()
+        _check_deadline(deadline)
+        expected_words = expected.split()
+        pairs = _checked_pairs(actual_words, expected_words, deadline)
+        same_words = all(x == y for x, y in pairs)
+        _check_deadline(deadline)
+    except (ValueError, VerificationTimeoutError):
+        return False
+    if same_words:
+        logger.warning("This was AC if spaces and newlines were ignored.")
+    return False
 
 
 def _write_actual_output(path: pathlib.Path, output: str, deadline: float) -> None:
@@ -494,7 +517,6 @@ def single_case(
                 match_result = compare_answer(
                     answer, expected, error=args.error, deadline=args.deadline
                 )
-                _check_deadline(args.deadline)
             if not match_result:
                 status = JudgeStatus.WA
 
@@ -534,7 +556,7 @@ def gnu_time_message(args: OjTestArguments):
 
     Show messages if GNU time is not available.
     """
-    if gnu.time_command() is None:
+    if gnu.time_command(deadline=args.deadline) is None:
         if platform.system() == "Darwin":
             logger.info(
                 "[HINT]: You can install GNU time with: $ brew install gnu-time",
@@ -597,6 +619,7 @@ def summarize(history: list[OjTestcaseResult]):
 
 
 def _run(args: OjTestArguments) -> OjTestResult:
+    _validate_limits(args.tle, args.deadline)
     gnu_time_message(args)
 
     if args.error is not None and args.error > 1:

@@ -33,6 +33,7 @@ from competitive_verifier.oj.oj_test import (
     OjTestArguments,
     OjTestcaseResult,
     OjTestResult,
+    compare_answer,
     gnu_time_message,
     measure_command,
     run_command,
@@ -996,6 +997,51 @@ def test_single_case_skips_judging_failed_solution(
     compare.assert_not_called()
 
 
+@pytest.mark.parametrize("actual", ["1", "1 "])
+def test_deadline_during_strict_comparison(mocker: MockerFixture, actual: str):
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.side_effect = [0.0, 1.0]
+    diagnostic = mocker.patch(f"{OJ_TEST_MODULE}._checked_pairs")
+    with pytest.raises(VerificationTimeoutError):
+        compare_answer(actual, "1", error=None, deadline=1.0)
+    diagnostic.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_strict_wa_survives_deadline_during_whitespace_check(
+    mocker: MockerFixture,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    interrupted: bool,
+):
+    case = tmp_path / "case"
+    case.write_text("1")
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("1 ", 0.0, None, 0)
+    )
+
+    def pairs(*args: object) -> list[tuple[str, str]]:
+        clock.perf_counter.return_value = 1.0
+        if interrupted:
+            raise VerificationTimeoutError
+        return [("1", "1")]
+
+    diagnostic = mocker.patch(f"{OJ_TEST_MODULE}._checked_pairs", side_effect=pairs)
+    args = OjTestArguments(
+        command="solution",
+        problem=MockCasesProblem([]),
+        error=None,
+        mle=None,
+        tle=None,
+        deadline=1.0,
+    )
+    assert single_case("case", case, case, args=args).status == JudgeStatus.WA
+    diagnostic.assert_called_once()
+    assert "spaces and newlines" not in caplog.text
+
+
 @pytest.mark.parametrize(
     ("count", "matches"),
     [
@@ -1007,6 +1053,7 @@ def test_single_case_skips_judging_failed_solution(
 def test_last_case_deadline_during_numeric_comparison(
     mocker: MockerFixture, tmp_path: pathlib.Path, count: int, matches: bool
 ):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
     case = tmp_path / "case"
     case.write_text("1 " * count)
     problem = MockCasesProblem([SystemTestCaseFile("last", case, case)])
@@ -1246,6 +1293,7 @@ def test_timeout(
     mock_judge: Problem,
     mock_perf_counter: MockType,
 ):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
     single_case_mock = mocker.patch(
         "competitive_verifier.oj.oj_test.single_case",
         return_value=make_result(
@@ -1675,6 +1723,7 @@ class MockCasesProblem(SystemTestCaseProvider):
 def test_timeout_after_completed_cases(
     mocker: MockerFixture, first_status: JudgeStatus, during_case: bool
 ):
+    mocker.patch(f"{OJ_TEST_MODULE}.gnu_time_message")
     cases = [
         SystemTestCaseFile(name, pathlib.Path(), pathlib.Path())
         for name in ("first", "second", "third")

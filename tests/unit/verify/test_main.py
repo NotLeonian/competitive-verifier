@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import pathlib
 import re
@@ -6,6 +7,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
 from pytest_mock import MockerFixture
 
 from competitive_verifier import app
@@ -21,6 +23,39 @@ from competitive_verifier.oj.problem import LibraryCheckerProblem
 from competitive_verifier.verify import Verify
 from competitive_verifier.verify.verifier import SplitState, Verifier
 from tests import LogComparer
+
+
+@pytest.mark.parametrize("option", ["--timeout", "--tle"])
+def test_verify_rejects_nan_time_limit(option: str, capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit) as exc:
+        app.ArgumentParser().parse(
+            ["verify", "--verify-json", "verify.json", f"{option}=NaN"]
+        )
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert option in error
+    assert "NaN" in error
+
+
+@pytest.mark.parametrize("field", ["timeout", "default_tle"])
+def test_verify_model_rejects_nan_time_limit(field: str):
+    with pytest.raises(ValidationError, match="NaN"):
+        Verify.model_validate({"verify_files_json": "verify.json", field: math.nan})
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf])
+def test_verify_accepts_infinite_time_limits(value: float):
+    parsed = app.ArgumentParser().parse(
+        [
+            "verify",
+            "--verify-json",
+            "verify.json",
+            f"--timeout={value}",
+            f"--tle={value}",
+        ]
+    )
+    assert isinstance(parsed, Verify)
+    assert parsed.timeout == parsed.default_tle == value
 
 
 @pytest.mark.allow_mkdir
