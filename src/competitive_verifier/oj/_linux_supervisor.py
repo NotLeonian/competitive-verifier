@@ -94,25 +94,31 @@ def _poll_leader(proc: subprocess.Popen[bytes]) -> int | None:
             return None
 
 
-def _wait(
+def wait_for_exit(
     proc: subprocess.Popen[bytes],
     control: socket.socket,
     child_exit: socket.socket,
     deadline: float,
 ) -> int | None:
+    # Startup may already have exhausted the verification budget.
+    if time.perf_counter() >= deadline:
+        return None
     with selectors.DefaultSelector() as selector:
         selector.register(control, selectors.EVENT_READ)
         selector.register(child_exit, selectors.EVENT_READ)
         while True:
             status = _poll_leader(proc)
+            if status is not None:
+                return status
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 return None
-            if status is not None:
-                return status
             # epoll stores milliseconds in a signed int.
             remaining = min(remaining, (2**31 - 1) // 1000)
-            for key, _ in selector.select(remaining):
+            events = selector.select(remaining)
+            if not events and time.perf_counter() >= deadline:
+                return None
+            for key, _ in events:
                 if key.fileobj is control:
                     # The verifier closed the socket and no longer needs this run.
                     return None
@@ -154,7 +160,7 @@ def _run(
                     # Preserve the command's inherited signal mask, but always
                     # receive SIGCHLD in the supervisor itself.
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
-                    status = _wait(proc, control, rx, min(deadline, limit))
+                    status = wait_for_exit(proc, control, rx, min(deadline, limit))
                     elapsed = time.perf_counter() - started
                 finally:
                     proc.kill()

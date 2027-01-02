@@ -994,6 +994,83 @@ def test_single_case_skips_judging_failed_solution(
     compare.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("count", "matches"),
+    [
+        pytest.param(10_000, True, id="during-comparison"),
+        pytest.param(1, True, id="before-ac"),
+        pytest.param(1, False, id="before-wa"),
+    ],
+)
+def test_last_case_deadline_during_numeric_comparison(
+    mocker: MockerFixture, tmp_path: pathlib.Path, count: int, matches: bool
+):
+    case = tmp_path / "case"
+    case.write_text("1 " * count)
+    problem = MockCasesProblem([SystemTestCaseFile("last", case, case)])
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command",
+        return_value=OjExecInfo("1.0 " * count, 0.0, None, 0),
+    )
+
+    def compare(actual: str, expected: str, *, error: float) -> bool:
+        clock.perf_counter.return_value = 2.0
+        return matches
+
+    comparisons = mocker.patch(
+        f"{OJ_TEST_MODULE}._equal_or_closed_float", side_effect=compare
+    )
+    with pytest.raises(VerificationTimeoutError):
+        oj.test(
+            problem=problem,
+            command="solution",
+            env=None,
+            tle=None,
+            mle=None,
+            error=1e-6,
+            deadline=1.0,
+        )
+    assert comparisons.called
+    if count > 1:
+        assert comparisons.call_count < count
+
+
+def test_deadline_while_reading_expected_output(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+):
+    case = tmp_path / "case"
+    case.touch()
+    clock = mocker.patch(f"{OJ_TEST_MODULE}.time")
+    clock.perf_counter.return_value = 0.0
+    mocker.patch(
+        f"{OJ_TEST_MODULE}.measure_command", return_value=OjExecInfo("", 0.0, None, 0)
+    )
+
+    def read(size: int) -> str:
+        assert clock.perf_counter.return_value < 1.0
+        clock.perf_counter.return_value = 2.0
+        return "x" * size
+
+    output = mocker.MagicMock(spec=pathlib.Path)
+    stream = output.open.return_value.__enter__.return_value
+    stream.read.side_effect = read
+    compare = mocker.patch(f"{OJ_TEST_MODULE}.compare_answer")
+    args = OjTestArguments(
+        command="solution",
+        problem=MockCasesProblem([]),
+        error=None,
+        mle=None,
+        tle=None,
+        deadline=1.0,
+    )
+    with pytest.raises(VerificationTimeoutError):
+        single_case("last", case, output, args=args)
+    stream.read.assert_called_once()
+    compare.assert_not_called()
+
+
 def test_single_case_error(
     mocker: MockerFixture,
     mock_judge: Problem,

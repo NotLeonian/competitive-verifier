@@ -77,13 +77,23 @@ else:
             stderr=stderr,
             start_new_session=True,
         ) as proc:
+            timeout_error = None
             try:
                 yield proc
+            except subprocess.TimeoutExpired as exc:
+                timeout_error = exc
+                raise
             finally:
                 # The group can outlive its leader. Descendants that changed
                 # sessions are outside the reach of this fallback.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
+                if timeout_error is not None:
+                    # A timeout in communicate's final wait omits buffered output.
+                    # Only retry after EOF: a detached child might still own a pipe.
+                    pipes = [p for p in (proc.stdout, proc.stderr) if p is not None]
+                    if pipes and all(p.closed for p in pipes):
+                        timeout_error.output, timeout_error.stderr = proc.communicate()
 
 
 def run_process(
@@ -147,13 +157,8 @@ def run_process(
             error.stderr,
             deadline_expired=deadline < limit,
         )
-    return ProcessResult(
-        proc.returncode if finished < end else None,
-        finished - begin,
-        output,
-        errors,
-        deadline_expired=finished >= end and deadline < limit,
-    )
+    # A timed wait may observe a completed process on a late poll.
+    return ProcessResult(proc.returncode, finished - begin, output, errors)
 
 
 def _run_timed_command(
@@ -366,16 +371,44 @@ def _equal_or_closed_float(actual: str, expected: str, *, error: float) -> bool:
     )
 
 
-def compare_answer(actual: str, expected: str, *, error: float | None) -> bool:
-    """Compare two byte strings.
+def _check_deadline(deadline: float) -> None:
+    if deadline != math.inf and time.perf_counter() >= deadline:
+        raise VerificationTimeoutError
 
-    Args:
-        actual (bytes): Actual output
-        expected (bytes): Expected output
-        error (float | None): Margin of error
-    Returns:
-        bool: True if they are considered equal
-    """
+
+def _read_expected_output(path: pathlib.Path, deadline: float) -> str:
+    if deadline == math.inf:
+        return path.read_text()
+
+    _check_deadline(deadline)
+    chunks: list[str] = []
+    with path.open() as stream:
+        while chunk := stream.read(64 * 1024):
+            _check_deadline(deadline)
+            chunks.append(chunk)
+    return "".join(chunks)
+
+
+def _checked_pairs(
+    actual: list[str], expected: list[str], deadline: float
+) -> Generator[tuple[str, str], None, None]:
+    pairs = zip(actual, expected, strict=True)
+    if deadline == math.inf:
+        yield from pairs
+        return
+
+    # Check both long lines and large numbers of short lines without timing each word.
+    for index, pair in enumerate(pairs):
+        if index % 1024 == 0:
+            _check_deadline(deadline)
+        yield pair
+
+
+def compare_answer(
+    actual: str, expected: str, *, error: float | None, deadline: float = math.inf
+) -> bool:
+    """Compare outputs, allowing a numeric tolerance when error is set."""
+    _check_deadline(deadline)
     actual = actual.replace("\r\n", "\n")
     expected = expected.replace("\r\n", "\n")
 
@@ -387,20 +420,23 @@ def compare_answer(actual: str, expected: str, *, error: float | None) -> bool:
         if error is None:
             actual_words = actual.split()
             expected_words = expected.split()
-            if all(x == y for x, y in zip(actual_words, expected_words, strict=True)):
+            if all(
+                x == y
+                for x, y in _checked_pairs(actual_words, expected_words, deadline)
+            ):
                 logger.warning("This was AC if spaces and newlines were ignored.")
             return False
 
         actual_lines = actual.rstrip("\n").split("\n")
         expected_lines = expected.rstrip("\n").split("\n")
 
-        for actual_line, expected_line in zip(
-            actual_lines, expected_lines, strict=True
+        for actual_line, expected_line in _checked_pairs(
+            actual_lines, expected_lines, deadline
         ):
             actual_words = actual_line.split()
             expected_words = expected_line.split()
 
-            for x, y in zip(actual_words, expected_words, strict=True):
+            for x, y in _checked_pairs(actual_words, expected_words, deadline):
                 if not _equal_or_closed_float(x, y, error=error):
                     return False
     except ValueError:
@@ -487,19 +523,20 @@ def single_case(
         )
         if status == JudgeStatus.AC:
             checker = args.problem.checker
-            match_result = (
-                special_judge(
+            if checker:
+                match_result = special_judge(
                     str(checker),
                     answer,
                     input_path=test_input_path,
                     expected_output_path=test_output_path,
                     deadline=args.deadline,
                 )
-                if checker
-                else compare_answer(
-                    answer, test_output_path.read_text(), error=args.error
+            else:
+                expected = _read_expected_output(test_output_path, args.deadline)
+                match_result = compare_answer(
+                    answer, expected, error=args.error, deadline=args.deadline
                 )
-            )
+                _check_deadline(args.deadline)
             if not match_result:
                 status = JudgeStatus.WA
 
@@ -616,9 +653,7 @@ def _run(args: OjTestArguments) -> OjTestResult:
     # run tests
     history: list[OjTestcaseResult] = []
     for t in tests:
-        if time.perf_counter() > args.deadline:
-            raise VerificationTimeoutError
-
+        _check_deadline(args.deadline)
         history.append(single_case(t.name, t.input_path, t.output_path, args=args))
 
     return summarize(history)

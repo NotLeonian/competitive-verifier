@@ -32,6 +32,9 @@ from competitive_verifier.oj.oj_test import (
     special_judge,
 )
 
+if sys.platform == "linux":
+    from competitive_verifier.oj import _linux_run, _linux_supervisor
+
 SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 PASS = [sys.executable, "-c", "pass"]
 
@@ -126,6 +129,69 @@ def test_captured_timeout_preserves_partial_bytes():
         command.exec_command(text=True, capture_output=True, timeout=1)
     assert exc.value.timeout == 1
     assert (exc.value.output, exc.value.stderr) == (b"\xe3", b"err")
+
+
+@pytest.fixture
+def posix_fallback(mocker: MockerFixture):
+    if sys.platform == "win32":
+        pytest.skip("requires POSIX process groups")
+    if sys.platform == "linux":
+        mocker.patch.object(
+            _linux_run,
+            "run",
+            side_effect=_linux_run.SubreaperUnavailableError("test fallback"),
+        )
+
+
+@pytest.mark.usefixtures("posix_fallback")
+def test_completed_process_keeps_exit_code_after_late_poll(mocker: MockerFixture):
+    deadline = time.perf_counter() + 5
+    clock = mocker.patch("competitive_verifier.oj.oj_test.time")
+    clock.perf_counter.return_value = deadline - 5
+
+    def late_poll(
+        proc: subprocess.Popen[bytes], *, timeout: float
+    ) -> tuple[None, None]:
+        proc.wait(timeout=timeout)
+        # The caller can resume after the deadline even when the child exited in time.
+        clock.perf_counter.return_value = deadline + 1
+        return None, None
+
+    mocker.patch.object(subprocess.Popen, "communicate", late_poll)
+    result = exec_command(
+        [sys.executable, "-c", "raise SystemExit(17)"], deadline=deadline
+    )
+    assert result.returncode == 17
+
+
+def test_linux_supervisor_keeps_observed_exit_code(mocker: MockerFixture):
+    if sys.platform != "linux":
+        pytest.skip("requires the Linux supervisor")
+    clock = mocker.patch.object(_linux_supervisor, "time")
+    clock.perf_counter.return_value = 0.0
+
+    def poll_leader(proc: subprocess.Popen[bytes]) -> int:
+        clock.perf_counter.return_value = 2.0
+        return 17
+
+    mocker.patch.object(_linux_supervisor, "_poll_leader", poll_leader)
+    control, child_exit = socket.socketpair()
+    with control, child_exit:
+        status = _linux_supervisor.wait_for_exit(
+            mocker.Mock(), control, child_exit, deadline=1.0
+        )
+    assert status == 17
+
+
+@pytest.mark.usefixtures("posix_fallback")
+def test_captured_timeout_after_both_pipes_close():
+    program = (
+        "import os, time; os.write(1, b'out'); os.write(2, b'err'); "
+        "os.close(1); os.close(2); time.sleep(30)"
+    )
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        exec_command([sys.executable, "-c", program], capture_output=True, timeout=1)
+    assert (exc.value.output, exc.value.stderr) == (b"out", b"err")
 
 
 def test_command_verification():
